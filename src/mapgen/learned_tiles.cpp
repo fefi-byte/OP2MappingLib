@@ -1155,7 +1155,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
         if (p.symmetry == Sym::Rot180 || p.symmetry == Sym::Quad) andImage(true, true);
         for (size_t i = 0; i < all.v.size(); ++i) if (!all.v[i]) forSpawns.v[i] = kImpassable1;
     }
-    r.spawns = pickSpawns(forSpawns, p.spawns, p.spawnClearance, p.symmetry, rng);
+    r.spawns = pickSpawns(forSpawns, p, rng);
     const double cellsAll = double(w) * h;
     r.passableShare = double(open.count()) / cellsAll;
     r.connected = connected(cells, r.spawns);

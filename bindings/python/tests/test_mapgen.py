@@ -21,6 +21,7 @@ Checks:
 """
 from __future__ import annotations
 
+import math
 import json
 import sys
 import time
@@ -121,6 +122,16 @@ def main() -> int:
         if tpl == "newterra":
             check(len(m.volcanoes) == 1 and m.lava_zones and m.stats["rivers"] > 0,
                   "newterra: a volcano with a lava zone and riverbeds")
+
+    # Spawn layouts: 8 starts on 256x256 keep away from the edge (auto margin 256 // 12 = 21).
+    for lay in (0, 1):
+        m = MapGenerator("plains", width=256, height=256, seed=2, spawns=8, cliffs=0.2, spawn_layout=lay).generate(profile)
+        edge = min(min(x, y, 255 - x, 255 - y) for x, y in m.spawns)
+        apart = min(math.dist(a, b) for i, a in enumerate(m.spawns) for b in m.spawns[i + 1:])
+        print(f"spawn layout {lay}: edge {edge}, apart {apart:.1f}")
+        check(len(m.spawns) == 8 and edge >= 21 and m.stats["connected"] == 1.0, f"spawn layout {lay}: 8 starts off the edge")
+    m = MapGenerator("plains", width=256, height=256, seed=2, spawns=8, spawn_margin=40).generate(profile)
+    check(min(min(x, y, 255 - x, 255 - y) for x, y in m.spawns) >= 40, "spawn_margin 40 is kept")
 
     # 3. Features, symmetry, errors.
     g = MapGenerator("plains", seed=7)

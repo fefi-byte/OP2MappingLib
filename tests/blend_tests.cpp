@@ -10,6 +10,7 @@
 // tests/vectors/), so they also check that every binding gets identical output.
 #include "op2maplib/op2maplib.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -550,6 +551,63 @@ int main(int argc, char** argv) {
         CHECK(om_mapgen_generate(p, s, err, sizeof err) == nullptr && err[0] != '\0');
         om_mapgen_settings_free(s);
         CHECK(om_mapgen_generate(nullptr, nullptr, err, sizeof err) == nullptr);
+    }
+
+    // --- Spawn layouts --------------------------------------------------------
+    std::printf("spawn layouts\n");
+    {
+        // 8 starts on 256 x 256: spread and ring keep the edge margin (auto: 256 / 12 = 21),
+        // spread also keeps them apart; quad mirrors two starts per quarter.
+        auto starts = [&](int layout, int sym, std::vector<int32_t>& xy) {
+            om_mapgen_settings* s = om_mapgen_settings_create("plains");
+            om_mapgen_set(s, "width", 256);
+            om_mapgen_set(s, "height", 256);
+            om_mapgen_set(s, "cliffs", 0.2);
+            om_mapgen_set(s, "spawns", 8);
+            om_mapgen_set(s, "symmetry", sym);
+            CHECK(om_mapgen_set(s, "spawn_layout", layout) == 0);
+            om_mapgen_set_seed(s, 1);
+            om_mapgen_result* r = om_mapgen_generate(p, s, err, sizeof err);
+            CHECK(r != nullptr);
+            int n = 0;
+            if (r) {
+                n = om_mapgen_point_count(r, OM_MAPGEN_SPAWNS);
+                xy.assign(size_t(2 * n), 0);
+                om_mapgen_get_points(r, OM_MAPGEN_SPAWNS, xy.data(), n);
+                CHECK(om_mapgen_stat(r, "connected") == 1.0);
+            }
+            om_mapgen_result_free(r);
+            om_mapgen_settings_free(s);
+            return n;
+        };
+        auto edge = [](const std::vector<int32_t>& xy) {
+            int e = 1 << 30;
+            for (size_t i = 0; i + 1 < xy.size(); i += 2)
+                e = std::min(e, std::min(std::min(xy[i], xy[i + 1]), std::min(255 - xy[i], 255 - xy[i + 1])));
+            return e;
+        };
+        auto apart = [](const std::vector<int32_t>& xy) {
+            double d = 1e9;
+            for (size_t i = 0; i + 1 < xy.size(); i += 2)
+                for (size_t j = i + 2; j + 1 < xy.size(); j += 2)
+                    d = std::min(d, std::hypot(double(xy[i] - xy[j]), double(xy[i + 1] - xy[j + 1])));
+            return d;
+        };
+        std::vector<int32_t> a, b, c, q;
+        CHECK(starts(0, OM_SYMMETRY_NONE, a) == 8);
+        CHECK(starts(1, OM_SYMMETRY_NONE, b) == 8);
+        CHECK(starts(2, OM_SYMMETRY_NONE, c) == 8);
+        CHECK(starts(0, OM_SYMMETRY_QUAD, q) == 8);
+        CHECK(edge(a) >= 21 && edge(b) >= 21);
+        CHECK(apart(a) >= 50 && apart(q) >= 50);
+        // the mirror image of every quad start is a start, too
+        for (size_t i = 0; i + 1 < q.size(); i += 2) {
+            bool found = false;
+            for (size_t j = 0; j + 1 < q.size(); j += 2) found |= q[j] == 255 - q[i] && q[j + 1] == q[i + 1];
+            CHECK(found);
+        }
+        std::printf("  spread: edge %d, apart %.1f; ring: edge %d, apart %.1f; classic: edge %d, apart %.1f; quad: edge %d, apart %.1f\n",
+                    edge(a), apart(a), edge(b), apart(b), edge(c), apart(c), edge(q), apart(q));
     }
 
     // --- Learned map generator ----------------------------------------------
