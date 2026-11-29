@@ -100,6 +100,9 @@ struct Params {
     Sym symmetry = Sym::None;
     int spawns = 0;             ///< spawn points (0 = none)
     int spawnClearance = 6;     ///< free radius per spawn point, in tiles
+    int spawnMargin = -1;       ///< least distance of a spawn to the map edge, -1 = auto (1/12 of the shorter side)
+    int spawnLayout = 0;        ///< 0 spread, 1 ring around the middle, 2 classic (old farthest-point picking)
+    double spawnFairness = 0.5; ///< spread: weight of equal surroundings against pure spacing (0..1)
     double cliffs = 0.0;        ///< plateau share (0 = none)
     int ramps = 2;              ///< ramps (gaps in the cliff ring) per map
     int volcanoes = 0;
@@ -202,8 +205,10 @@ Mask passableMask(const Grid<uint8_t>& cellTypes);
 Floats clearance(const Mask& passable, int radius);
 /// _groesstes_gebiet: largest 4-connected area of a mask.
 Mask largestArea(const Mask& m);
-/// _pick_spawns: free, far-apart start positions.
-std::vector<Point> pickSpawns(const Grid<uint8_t>& cellTypes, int count, int clearance, Sym s, Rng& rng);
+/// Start positions (spawns, spawn_layout, spawn_margin, spawn_fairness, spawn_clearance, symmetry).
+std::vector<Point> pickSpawns(const Grid<uint8_t>& cellTypes, const Params& p, Rng& rng);
+/// Effective least distance of a spawn to the map edge.
+int spawnMargin(const Params& p);
 /// _connected: all spawns reachable from each other over passable cells.
 bool connected(const Grid<uint8_t>& cellTypes, const std::vector<Point>& spawns);
 

@@ -383,10 +383,22 @@ OM_API void OM_CALL om_mapgen_settings_free(om_mapgen_settings* settings);
 
 /**
  * Sets a numeric setting. Returns 0, or -1 for an unknown key. Keys (default):
- *   width, height (128)     map size in cells, 16..1024 (OP2: powers of two)
+ *   width, height (128)     map size in cells, 16..1024 (OP2: powers of two, loads at most
+ *                           1024 x 512)
  *   roughness (template)    0 = soft large areas .. 1 = rugged
  *   symmetry (0)            om_mapgen_symmetry
  *   spawns (0)              spawn points; spawn_clearance (6) free radius each
+ *   spawn_layout (0)        0 spread: far apart and away from the edge (an edge counts
+ *                           double, so a start keeps at least half the player spacing
+ *                           from it), best of several tries by spacing and equal
+ *                           surroundings; 1 ring around the middle; 2 classic picking
+ *                           (before 0.4: starts tend to hug the edges)
+ *   spawn_margin (-1)       least distance of a start to the map edge, -1 = 1/12 of the
+ *                           shorter side (never below spawn_clearance + 2)
+ *   spawn_fairness (0.5)    spread: weight of equal surroundings (reachable ground near
+ *                           each start) against pure spacing, 0..1. With symmetry the
+ *                           mirror images count for the spacing; quad with 8 spawns
+ *                           gives two mirrored starts per quarter
  *   cliffs (0)              plateau share; ramps (2) gaps per plateau ring
  *   volcanoes (template)    with lava_zone_tiles (300) lava-possible cells each
  *   smooth (2)              smoothing passes against specks

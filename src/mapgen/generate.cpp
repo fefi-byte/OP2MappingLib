@@ -475,7 +475,7 @@ Result generateMap(const Profile& profile, const Params& in) {
     r.lavaZones.erase(std::remove_if(r.lavaZones.begin(), r.lavaZones.end(), [](const auto& z) { return z.empty(); }), r.lavaZones.end());
 
     if (!plan.empty()) zoneReport(cellTypes, plan, r.zones);
-    r.spawns = pickSpawns(cellTypes, p.spawns, p.spawnClearance, p.symmetry, rng);
+    r.spawns = pickSpawns(cellTypes, p, rng);
     r.tiles = canvas.tiles;
     r.cells = cellTypes;
     const double area = static_cast<double>(w) * h;
@@ -517,7 +517,7 @@ Result fromLargerWorld(const Profile& profile, const Params& in) {
             r.cells.at(x, y) = world.cells.at(x + R, y + R);
         }
     Rng rng(in.seed ^ 0x77656c74ull);   // "welt"
-    r.spawns = pickSpawns(r.cells, in.spawns, in.spawnClearance, in.symmetry, rng);
+    r.spawns = pickSpawns(r.cells, in, rng);
     const double area = static_cast<double>(w) * h;
     r.passableShare = static_cast<double>(passableMask(r.cells).count()) / area;
     r.connected = connected(r.cells, r.spawns);

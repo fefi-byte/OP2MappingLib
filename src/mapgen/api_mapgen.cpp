@@ -35,6 +35,9 @@ Field field(Params& p, const char* key) {
     if (k == "roughness") return {&p.roughness};
     if (k == "spawns") return {nullptr, &p.spawns};
     if (k == "spawn_clearance") return {nullptr, &p.spawnClearance};
+    if (k == "spawn_margin") return {nullptr, &p.spawnMargin};
+    if (k == "spawn_layout") return {nullptr, &p.spawnLayout};
+    if (k == "spawn_fairness") return {&p.spawnFairness};
     if (k == "cliffs") return {&p.cliffs};
     if (k == "ramps") return {nullptr, &p.ramps};
     if (k == "volcanoes") return {nullptr, &p.volcanoes};

@@ -259,11 +259,26 @@ C: `om_mapgen_settings_create`, `om_mapgen_set`, `om_mapgen_set_seed`,
 | `newterra` | landscape mode: a highland massif, mesas, dry riverbeds, one volcano |
 
 **Settings** (`set(key, value)`): `width`, `height` (16–1024; Outpost 2 wants
-powers of two), `roughness` (0–1), `symmetry` (none, mirror X, mirror Y,
-rot180, quad), `spawns`, `spawn_clearance`, `cliffs` (plateau share), `ramps`,
+powers of two and loads at most 1024 × 512), `roughness` (0–1), `symmetry` (none, mirror X, mirror Y,
+rot180, quad), `spawns`, `spawn_clearance`, `spawn_layout`, `spawn_margin`, `spawn_fairness`
+(see *Start positions* below), `cliffs` (plateau share), `ramps`,
 `volcanoes`, `lava_zone_tiles`, `smooth`, `vegetation_spacing`, `min_biome`,
 `details` (scatter, 0.5 ≈ the original maps), `landscape`, `rivers`, plus the
 seed. `set_mix({"mud": 0.5, "roc": 0.3, "san": 0.2})` replaces the mix.
+
+**Start positions.** `spawns` asks for that many starts (8 for an eight-player map), each
+fully free within `spawn_clearance` and all in one connected area. `spawn_layout` places them:
+
+| `spawn_layout` | placement |
+|---|---|
+| 0 spread (default) | far apart *and* away from the map edge: the edge counts double, so a start keeps at least half the player spacing from it; the best of several tries by spacing and equal surroundings (`spawn_fairness`, 0–1, default 0.5: weight of similar reachable ground around each start) |
+| 1 ring | evenly on an ellipse around the middle, each snapped to the nearest free cell (ignores symmetry) |
+| 2 classic | the picking before 0.4: farthest points only, so starts tend to sit on the edges and corners |
+
+`spawn_margin` is the least distance of a start to the edge (default -1 = a twelfth of the
+shorter side). With symmetry the starts are picked in the base half or quarter and mirrored;
+the mirror images count for the spacing, so `quad` with 8 spawns gives two mirrored starts
+per quarter. Spawns only steer the start positions -- the map tiles stay the same.
 
 **Features** are placed before the random layout: valley, mountain, plateau,
 clearing (kept free of cliffs and scatter), choke (a barrier with one gap).
