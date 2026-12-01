@@ -1,8 +1,10 @@
 // Inference engine of the learned map generator; see net.hpp.
 #include "net.hpp"
+#include "timing.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -69,34 +71,55 @@ Pool::~Pool() {
     for (auto& t : workers_) t.join();
 }
 
-void Pool::work(int) {
-    uint64_t seen = 0;
+namespace {
+inline void cpuRelax() {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_ia32_pause();
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86_FP))
+    _mm_pause();
+#endif
+}
+}  // namespace
+
+bool Pool::claim(uint32_t round, int n, int& item) {
+    uint64_t t = ticket_.load(std::memory_order_acquire);
     for (;;) {
-        const std::function<void(int)>* job;
-        {
+        if (uint32_t(t >> 32) != round || int(uint32_t(t)) >= n) return false;
+        if (ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            item = int(uint32_t(t));
+            return true;
+        }
+    }
+}
+
+void Pool::work(int) {
+    uint32_t seen = 0;
+    for (;;) {
+        // Wait for a new round: spin a little (jobs come in quick succession
+        // while a network runs), then sleep.
+        uint32_t round = uint32_t(ticket_.load(std::memory_order_acquire) >> 32);
+        for (int spin = 0; round == seen && spin < 20000 && !stop_.load(std::memory_order_relaxed); ++spin) {
+            cpuRelax();
+            round = uint32_t(ticket_.load(std::memory_order_acquire) >> 32);
+        }
+        if (round == seen) {
             std::unique_lock<std::mutex> lk(m_);
-            start_.wait(lk, [&] { return stop_ || round_ != seen; });
+            sleepers_.fetch_add(1);
+            start_.wait(lk, [&] { return stop_.load() || uint32_t(ticket_.load() >> 32) != seen; });
+            sleepers_.fetch_sub(1);
             if (stop_) return;
-            seen = round_;
-            job = job_;
-            ++busy_;
+            round = uint32_t(ticket_.load() >> 32);
         }
-        for (;;) {
-            int i;
-            {
-                // Only items of the round this job belongs to: the caller may
-                // already have finished it and started the next one.
-                std::lock_guard<std::mutex> lk(m_);
-                if (round_ != seen || !job || next_ >= n_) break;
-                i = next_++;
-            }
+        if (stop_) return;
+        seen = round;
+        // job_ and n_ were written before the round was published.
+        const std::function<void(int)>* job = job_.load(std::memory_order_acquire);
+        const int n = n_.load(std::memory_order_acquire);
+        int i;
+        while (claim(round, n, i)) {
             (*job)(i);
+            finished_.fetch_add(1, std::memory_order_acq_rel);
         }
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            --busy_;
-        }
-        done_.notify_all();
     }
 }
 
@@ -106,26 +129,22 @@ void Pool::run(int n, const std::function<void(int)>& f) {
         for (int i = 0; i < n; ++i) f(i);
         return;
     }
-    {
-        std::lock_guard<std::mutex> lk(m_);
-        job_ = &f;
-        n_ = n;
-        next_ = 0;
-        ++round_;
+    // Only this thread starts rounds, and only after the last one has finished.
+    const uint32_t round = uint32_t(ticket_.load() >> 32) + 1;
+    job_.store(&f, std::memory_order_relaxed);
+    n_.store(n, std::memory_order_relaxed);
+    finished_.store(0, std::memory_order_relaxed);
+    ticket_.store(uint64_t(round) << 32);   // publishes job_, n_ and the reset count
+    if (sleepers_.load() > 0) {
+        { std::lock_guard<std::mutex> lk(m_); }
+        start_.notify_all();
     }
-    start_.notify_all();
-    for (;;) {
-        int i;
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            if (next_ >= n_) break;
-            i = next_++;
-        }
+    int i;
+    while (claim(round, n, i)) {
         f(i);
+        finished_.fetch_add(1, std::memory_order_acq_rel);
     }
-    std::unique_lock<std::mutex> lk(m_);
-    done_.wait(lk, [&] { return busy_ == 0 && next_ >= n_; });
-    job_ = nullptr;
+    while (finished_.load(std::memory_order_acquire) < n) cpuRelax();
 }
 
 // ---------------------------------------------------------------------------
@@ -262,9 +281,8 @@ namespace {
 #define OM_HOT
 #endif
 
-constexpr int kCoTask = 32;    // output channels per task (a multiple of kG)
+constexpr int kCoTask = 48;    // output channels per task (a multiple of kG)
 constexpr int kPTask = 512;    // pixels per task
-constexpr int kR = 4;   // convolution register block: 4 output channels x 16 pixels
 
 // 8-float vectors: GCC/Clang vector types, SSE2 intrinsics for MSVC on x86.
 // Without either the scalar loops run; every path does the same operations
@@ -329,85 +347,126 @@ inline v8 vpow2(vi8 n) {
 }
 #endif
 
-constexpr int kG = 4;   // gemm register block: 4 output channels x 16 pixels
+constexpr int kG = 6;   // gemm register block: 6 output channels x 16 pixels (12 accumulators)
 
-/// Register blocks of gemm: rows [co0, co1) x pixels [p0, p1). Wp holds the
-/// weights of each block of kG rows interleaved: Wp[(blk * jn + j) * kG + r].
+#if defined(__GNUC__) || defined(__clang__)
+#define OM_INLINE inline __attribute__((always_inline))
+#else
+#define OM_INLINE __forceinline
+#endif
+
+#ifdef OM_VEC
+/// R output rows x 16 pixels from ps: out[r][p] = b[r] + sum_j w(j, r) * rows[j][p],
+/// w(j, r) = wt[j * js + r]. The sum runs over j in order.
+template <int R>
+OM_INLINE void gemmTile(int jn, const float* wt, int js, const float* b, const float* const* rows, int ps, float* out,
+                        size_t P) {
+    v8 a[R][2];
+    for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = splat(b ? b[r] : 0.f);
+    for (int j = 0; j < jn; ++j) {
+        const v8 x0 = load8(rows[j] + ps), x1 = load8(rows[j] + ps + 8);
+        const float* wj = wt + size_t(j) * js;
+        for (int r = 0; r < R; ++r) {
+            const v8 wv = splat(wj[r]);
+            a[r][0] += wv * x0;
+            a[r][1] += wv * x1;
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        store8(out + size_t(r) * P + ps, a[r][0]);
+        store8(out + size_t(r) * P + ps + 8, a[r][1]);
+    }
+}
+#endif
+
+#if defined(OM_VEC) && !defined(OM_FORCE_SSE) && defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__linux__)
+#define OM_AVX512 1
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"
+typedef float v16 __attribute__((vector_size(64)));
+
+/// As gemmTile, 32 pixels with 16-float vectors (AVX-512): the same operations per value.
+template <int R>
+__attribute__((target("avx512f,avx512vl"), always_inline)) inline void gemmTile32(int jn, const float* wt, int js,
+                                                                                const float* b, const float* const* rows,
+                                                                                int ps, float* out, size_t P) {
+    v16 a[R][2];
+    for (int r = 0; r < R; ++r) {
+        const float bv = b ? b[r] : 0.f;
+        a[r][0] = a[r][1] = v16{bv, bv, bv, bv, bv, bv, bv, bv, bv, bv, bv, bv, bv, bv, bv, bv};
+    }
+    for (int j = 0; j < jn; ++j) {
+        v16 x0, x1;
+        std::memcpy(&x0, rows[j] + ps, sizeof x0);
+        std::memcpy(&x1, rows[j] + ps + 16, sizeof x1);
+        const float* wj = wt + size_t(j) * js;
+        for (int r = 0; r < R; ++r) {
+            const float f = wj[r];
+            const v16 wv = v16{f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f};
+            a[r][0] += wv * x0;
+            a[r][1] += wv * x1;
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        std::memcpy(out + size_t(r) * P + ps, &a[r][0], sizeof(v16));
+        std::memcpy(out + size_t(r) * P + ps + 16, &a[r][1], sizeof(v16));
+    }
+}
+
+/// gemmBlock's 32-pixel strips on AVX-512; returns where the strips end.
+__attribute__((target("avx512f,avx512vl"))) int gemmStrips512(int co0, int co1, int p0, int p1, int jn, const float* W,
+                                                              const float* Wp, const float* b, const float* const* rows,
+                                                              int P, float* out) {
+    const int coFull = co0 + (co1 - co0) / kG * kG;
+    int ps = p0;
+    for (; ps + 32 <= p1; ps += 32) {
+        for (int cs = co0; cs < coFull; cs += kG)
+            gemmTile32<kG>(jn, Wp + size_t(cs / kG) * jn * kG, kG, b ? b + cs : nullptr, rows, ps, out + size_t(cs) * P,
+                           size_t(P));
+        for (int co = coFull; co < co1; ++co)
+            gemmTile32<1>(jn, W + size_t(co) * jn, 1, b ? b + co : nullptr, rows, ps, out + size_t(co) * P, size_t(P));
+    }
+    return ps;
+}
+#pragma GCC diagnostic pop
+
+bool haveAvx512() {
+    static const bool v = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+                          !std::getenv("OM_NO_AVX512");
+    return v;
+}
+#endif
+
+/// Register blocks of gemm: rows [co0, co1) x pixels [p0, p1); co0 is a
+/// multiple of kG. Wp holds the weights of each block of kG rows interleaved:
+/// Wp[(blk * jn + j) * kG + r]; rows past the last full block use W.
 OM_HOT void gemmBlock(int co0, int co1, int p0, int p1, int jn, const float* W, const float* Wp, const float* b,
                       const float* const* rows, int P, float* out) {
-    const int coFull = co0 + (co1 - co0) / kG * kG;
 #ifdef OM_VEC
+    const int coFull = co0 + (co1 - co0) / kG * kG;
     int ps = p0;
+#ifdef OM_AVX512
+    if (haveAvx512()) ps = gemmStrips512(co0, co1, p0, p1, jn, W, Wp, b, rows, P, out);
+#endif
     // A 16-pixel strip of every input row stays in L1 while all channel blocks use it.
-    for (; ps + 16 <= p1; ps += 16)
-        for (int cs = co0; cs < coFull; cs += kG) {
-            v8 a[kG][2];
-            for (int r = 0; r < kG; ++r) a[r][0] = a[r][1] = splat(b ? b[cs + r] : 0.f);
-            const float* w0 = Wp + size_t(cs / kG) * jn * kG;
-            for (int j = 0; j < jn; ++j) {
-                const v8 x0 = load8(rows[j] + ps), x1 = load8(rows[j] + ps + 8);
-                const float* wj = w0 + size_t(j) * kG;
-                for (int r = 0; r < kG; ++r) {
-                    const v8 wv = splat(wj[r]);
-                    a[r][0] += wv * x0;
-                    a[r][1] += wv * x1;
-                }
-            }
-            for (int r = 0; r < kG; ++r) {
-                store8(out + size_t(cs + r) * P + ps, a[r][0]);
-                store8(out + size_t(cs + r) * P + ps + 8, a[r][1]);
-            }
-        }
+    for (; ps + 16 <= p1; ps += 16) {
+        for (int cs = co0; cs < coFull; cs += kG)
+            gemmTile<kG>(jn, Wp + size_t(cs / kG) * jn * kG, kG, b ? b + cs : nullptr, rows, ps, out + size_t(cs) * P,
+                         size_t(P));
+        for (int co = coFull; co < co1; ++co)
+            gemmTile<1>(jn, W + size_t(co) * jn, 1, b ? b + co : nullptr, rows, ps, out + size_t(co) * P, size_t(P));
+    }
     const int vecEnd = ps;
 #else
     (void)Wp;
     const int vecEnd = p0;
 #endif
-    // Everything the vector loop left: the pixel tail, and channels past the last full block.
+    // The pixel tail the vector loop left (all of it without vectors).
     for (int co = co0; co < co1; ++co)
-        for (int p = (co < coFull ? vecEnd : p0); p < p1; ++p) {
+        for (int p = vecEnd; p < p1; ++p) {
             float acc = b ? b[co] : 0.f;
             for (int j = 0; j < jn; ++j) acc += W[size_t(co) * jn + j] * rows[j][p];
             out[size_t(co) * P + p] = acc;
-        }
-}
-
-/// One output row of a k x k convolution over a zero-padded input, channels [cs, cs + kR).
-OM_HOT void convRow(int task, int H, int Wd, int cin, int cout, int k, int ph, int pw, const float* w, const float* b,
-                    const float* xp, Act& y) {
-    const int cs = (task / H) * kR, yy = task % H, nr = std::min(kR, cout - cs);
-    int xs = 0;
-#ifdef OM_VEC
-    if (nr == kR)
-        for (; xs + 16 <= Wd; xs += 16) {
-            v8 a[kR][2];
-            for (int r = 0; r < kR; ++r) a[r][0] = a[r][1] = splat(b[cs + r]);
-            for (int c = 0; c < cin; ++c)
-                for (int ky = 0; ky < k; ++ky) {
-                    const float* row = xp + (size_t(c) * ph + yy + ky) * pw + xs;
-                    for (int kx = 0; kx < k; ++kx) {
-                        const v8 x0 = load8(row + kx), x1 = load8(row + kx + 8);
-                        for (int r = 0; r < kR; ++r) {
-                            const v8 wv = splat(w[((size_t(cs + r) * cin + c) * k + ky) * k + kx]);
-                            a[r][0] += wv * x0;
-                            a[r][1] += wv * x1;
-                        }
-                    }
-                }
-            for (int r = 0; r < kR; ++r) {
-                store8(y.ch(cs + r) + size_t(yy) * Wd + xs, a[r][0]);
-                store8(y.ch(cs + r) + size_t(yy) * Wd + xs + 8, a[r][1]);
-            }
-        }
-#endif
-    for (; xs < Wd; ++xs)
-        for (int r = 0; r < nr; ++r) {
-            float acc = b[cs + r];
-            for (int c = 0; c < cin; ++c)
-                for (int ky = 0; ky < k; ++ky)
-                    for (int kx = 0; kx < k; ++kx)
-                        acc += w[((size_t(cs + r) * cin + c) * k + ky) * k + kx] * xp[(size_t(c) * ph + yy + ky) * pw + xs + kx];
-            y.ch(cs + r)[size_t(yy) * Wd + xs] = acc;
         }
 }
 
@@ -434,19 +493,31 @@ OM_HOT void dwChannel(const float* s, float* o, const float* k, float bias, int 
     }
 }
 
-/// out[co][p] = b[co] + sum_j W[co][j] * rows[j][p], j in order (whatever the blocking).
-void gemm(int cout, int jn, const float* W, const float* b, const std::vector<const float*>& rows, int P, float* out,
-          Pool& pool) {
-    // Tasks of kCoTask channels (a multiple of kG) x kPTask pixels.
-    const int cb = (cout + kCoTask - 1) / kCoTask, pb = (P + kPTask - 1) / kPTask;
+/// Wp for gemm: W (cout x jn) with each block of kG rows interleaved.
+std::vector<float> packRows(int cout, int jn, const float* W) {
     std::vector<float> Wp(size_t(cout / kG) * jn * kG);
     for (int blk = 0; blk < cout / kG; ++blk)
         for (int j = 0; j < jn; ++j)
             for (int r = 0; r < kG; ++r) Wp[(size_t(blk) * jn + j) * kG + r] = W[size_t(blk * kG + r) * jn + j];
+    return Wp;
+}
+
+/// out[co][p] = b[co] + sum_j W[co][j] * rows[j][p], j in order (whatever the blocking).
+/// Wp: W packed by packRows.
+void gemm(int cout, int jn, const float* W, const float* Wp, const float* b, const std::vector<const float*>& rows, int P,
+          float* out, Pool& pool) {
+    gen::timing::Scope tm("nn: 1x1 / gemm");
+    // Tasks of kCoTask channels (a multiple of kG) x pTask pixels; small planes
+    // get narrower pixel strips, so that every thread has work.
+    const int cb = (cout + kCoTask - 1) / kCoTask;
+    int pTask = kPTask;
+    const int want = 3 * pool.threads();
+    while (pTask > 64 && cb * ((P + pTask - 1) / pTask) < want) pTask /= 2;
+    const int pb = (P + pTask - 1) / pTask;
     pool.run(cb * pb, [&](int task) {
-        const int co0 = (task / pb) * kCoTask, p0 = (task % pb) * kPTask;
-        const int co1 = std::min(cout, co0 + kCoTask), p1 = std::min(P, p0 + kPTask);
-        gemmBlock(co0, co1, p0, p1, jn, W, Wp.data(), b, rows.data(), P, out);
+        const int co0 = (task / pb) * kCoTask, p0 = (task % pb) * pTask;
+        const int co1 = std::min(cout, co0 + kCoTask), p1 = std::min(P, p0 + pTask);
+        gemmBlock(co0, co1, p0, p1, jn, W, Wp, b, rows.data(), P, out);
     });
 }
 
@@ -470,6 +541,7 @@ void Conv::load(const Weights& wt, const std::string& name, int in, int out, int
     stride = strideK;
     w = wt.f(name + ".weight", size_t(out) * in * kernel * kernel);
     b = wt.f(name + ".bias", size_t(out));
+    packed = packRows(cout, cin * k * k, w);
 }
 
 Act Conv::operator()(const Act& x, Pool& pool) const {
@@ -478,7 +550,7 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
         Act y(cout, x.h, x.w);
         std::vector<const float*> rows(static_cast<size_t>(cin));
         for (int c = 0; c < cin; ++c) rows[size_t(c)] = x.ch(c);
-        gemm(cout, cin, w, b, rows, int(x.plane()), y.v.data(), pool);
+        gemm(cout, cin, w, packed.data(), b, rows, int(x.plane()), y.v.data(), pool);
         return y;
     }
     if (stride == k) {   // k x k, stride k, no padding: rearrange, then a 1x1 product
@@ -496,17 +568,29 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
                     rows[j] = d;
                 }
         Act y(cout, oh, ow);
-        gemm(cout, cin * k * k, w, b, rows, P, y.v.data(), pool);
+        gemm(cout, cin * k * k, w, packed.data(), b, rows, P, y.v.data(), pool);
         return y;
     }
-    // k x k, stride 1, same padding: over a zero-padded copy, terms in (c, ky, kx) order
+    // k x k, stride 1, same padding: a product like the 1x1 case over a
+    // zero-padded copy. Input row j = (c, ky, kx) is the padded plane of c
+    // shifted by (ky, kx); the product runs on the padded width (the extra
+    // columns are dropped), so every value is the bias plus its terms in
+    // (c, ky, kx) order, as before.
+    gen::timing::Scope tm("nn: conv k x k");
     const int pad = k / 2, H = x.h, Wd = x.w, pw = Wd + 2 * pad, ph = H + 2 * pad;
-    const std::vector<float> xp = padded(x, pad, pool);
+    std::vector<float> xp = padded(x, pad, pool);
+    xp.resize(xp.size() + size_t(2 * pad) + 16, 0.f);   // the shifted rows of the last plane read a little past it
+    const int P = H * pw;
+    std::vector<const float*> rows(size_t(cin) * k * k);
+    for (int c = 0; c < cin; ++c)
+        for (int ky = 0; ky < k; ++ky)
+            for (int kx = 0; kx < k; ++kx) rows[(size_t(c) * k + ky) * k + kx] = xp.data() + (size_t(c) * ph + ky) * pw + kx;
+    std::vector<float> wide(size_t(cout) * P);
+    gemm(cout, cin * k * k, w, packed.data(), b, rows, P, wide.data(), pool);
     Act y(cout, H, Wd);
-    const int cb = (cout + kR - 1) / kR;
-    pool.run(cb * H, [&](int task) {
-        convRow(task, H, Wd, cin, cout, k, ph, pw, w, b, xp.data(), y);
-    });
+    for (int co = 0; co < cout; ++co)
+        for (int yy = 0; yy < H; ++yy)
+            std::memcpy(y.ch(co) + size_t(yy) * Wd, wide.data() + (size_t(co) * H + yy) * pw, sizeof(float) * size_t(Wd));
     return y;
 }
 
@@ -545,6 +629,7 @@ OM_HOT double laneSquares(const float* v, size_t n, double mean) {
 }  // namespace
 
 void groupNorm(Act& x, const float* gamma, const float* beta, Pool& pool) {
+    gen::timing::Scope tm("nn: group norm");
     const int groups = 8, per = x.c / groups;
     const size_t P = x.plane();
     // Per channel in parallel, then per group in channel order.
@@ -629,16 +714,17 @@ void geluRow(float* s, size_t n) {
 }  // namespace
 
 void gelu(Act& x, Pool& pool) {
+    gen::timing::Scope tm("nn: gelu");
     pool.run(x.c, [&](int c) { geluRow(x.ch(c), x.plane()); });
 }
 
-void addUp2(Act& into, const Act& x) {
-    for (int c = 0; c < into.c; ++c) {
+void addUp2(Act& into, const Act& x, Pool& pool) {
+    pool.run(into.c, [&](int c) {
         float* d = into.ch(c);
         const float* s = x.ch(c);
         for (int y = 0; y < into.h; ++y)
             for (int xx = 0; xx < into.w; ++xx) d[size_t(y) * into.w + xx] += s[size_t(y / 2) * x.w + xx / 2];
-    }
+    });
 }
 
 void Sep::load(const Weights& wt, const std::string& name, int channels) {
@@ -652,19 +738,27 @@ void Sep::load(const Weights& wt, const std::string& name, int channels) {
 }
 
 void Sep::operator()(Act& x, Pool& pool) const {
-    Act t = x;
+    Act t(x.c, x.h, x.w);
+    pool.run(x.c, [&](int ch) { std::memcpy(t.ch(ch), x.ch(ch), sizeof(float) * x.plane()); });
     groupNorm(t, ng, nb, pool);
     Act d(c, x.h, x.w);
     const int H = x.h, W = x.w;
     const int pw = W + 4, ph = H + 4;
-    const std::vector<float> tp = padded(t, 2, pool);
-    pool.run(c, [&](int ch) {   // depthwise 5x5, padding 2, terms in (ky, kx) order
-        dwChannel(&tp[size_t(ch) * ph * pw], d.ch(ch), aw + size_t(ch) * 25, ab[ch], H, W, pw);
-    });
+    {
+        gen::timing::Scope tm("nn: depthwise 5x5");
+        const std::vector<float> tp = padded(t, 2, pool);
+        pool.run(c, [&](int ch) {   // depthwise 5x5, padding 2, terms in (ky, kx) order
+            dwChannel(&tp[size_t(ch) * ph * pw], d.ch(ch), aw + size_t(ch) * 25, ab[ch], H, W, pw);
+        });
+    }
     Act e = b(d, pool);
     gelu(e, pool);
     const Act f = cc(e, pool);
-    for (size_t i = 0; i < x.v.size(); ++i) x.v[i] += f.v[i];
+    pool.run(x.c, [&](int ch) {
+        float* d = x.ch(ch);
+        const float* s = f.ch(ch);
+        for (size_t i = 0; i < x.plane(); ++i) d[i] += s[i];
+    });
 }
 
 void Body::load(const Weights& wt, const std::string& p, int width, int nh1, int nh2, int nh3, int nv2) {
@@ -692,9 +786,9 @@ void Body::operator()(Act& h, Pool& pool) const {
     for (const Sep& s : h1) s(a, pool);
     Act c = d2(a, pool);
     for (const Sep& s : h2) s(c, pool);
-    addUp2(a, u2(c, pool));
+    addUp2(a, u2(c, pool), pool);
     for (const Sep& s : h3) s(a, pool);
-    addUp2(h, u1(a, pool));
+    addUp2(h, u1(a, pool), pool);
     for (const Sep& s : v2) s(h, pool);
     groupNorm(h, ng, nb, pool);
 }
@@ -730,11 +824,11 @@ void SketchNet::run(int h, int w, const int32_t* wall, const int32_t* ground, co
                     Act& groundLogits, Pool& pool) const {
     Act x = pos(borderPlanes(h, w, 8.f), pool);
     const size_t P = size_t(h) * w;
-    for (int c = 0; c < width; ++c) {
+    pool.run(width, [&](int c) {
         float* d = x.ch(c);
         for (size_t i = 0; i < P; ++i)
             d[i] = ((ew[size_t(wall[i]) * width + c] + eb[size_t(ground[i]) * width + c]) + ez[size_t(zone[i]) * width + c]) + d[i];
-    }
+    });
     Act hh = ein(x, pool);
     body(hh, pool);
     wallLogits = ow(hh, pool);
@@ -763,10 +857,10 @@ Act TileNet::sketchFeatures(int h, int w, const int32_t* wall, const int32_t* gr
     Pool::SerialBelow small(pool, size_t(h) * w, 256);
     Act s(width, h, w);
     const size_t P = size_t(h) * w;
-    for (int c = 0; c < width; ++c) {
+    pool.run(width, [&](int c) {
         float* d = s.ch(c);
         for (size_t i = 0; i < P; ++i) d[i] = ew[size_t(wall[i]) * width + c] + eb[size_t(ground[i]) * width + c];
-    }
+    });
     Act k = sk0(s, pool);
     gelu(k, pool);
     return sk2(k, pool);
@@ -776,15 +870,71 @@ Act TileNet::features(int h, int w, const int32_t* tiles, const Act& posPlanes, 
     Pool::SerialBelow small(pool, size_t(h) * w, 256);
     Act x = pos(posPlanes, pool);
     const size_t P = size_t(h) * w;
-    for (int c = 0; c < width; ++c) {
+    pool.run(width, [&](int c) {
         float* d = x.ch(c);
         const float* k = sketch.ch(c);
         for (size_t i = 0; i < P; ++i) d[i] = (emb[size_t(tiles[i]) * width + c] + d[i]) + k[i];
-    }
+    });
     Act hh = ein(x, pool);
     body(hh, pool);
     return hh;
 }
+
+namespace {
+
+/// project for cells [i0, i0 + n), n <= 16: the same sums as the scalar loop
+/// below (c in order, no fused multiply-add), only 16 cells side by side.
+OM_HOT void projectBlock(const Act& hh, const int* idx, int n, int C, int V, const float* ow, const float* obias,
+                         const float* emb, const float* bias, float* out) {
+#ifdef OM_VEC
+    std::vector<float> hv(size_t(C) * 16, 0.f), o(size_t(C) * 16);
+    for (int c = 0; c < C; ++c)
+        for (int k = 0; k < n; ++k) hv[size_t(c) * 16 + k] = hh.ch(c)[size_t(idx[k])];
+    for (int r = 0; r < C; ++r) {
+        v8 a0 = splat(obias[r]), a1 = a0;
+        const float* wr = ow + size_t(r) * C;
+        for (int c = 0; c < C; ++c) {
+            const v8 wv = splat(wr[c]);
+            a0 += wv * load8(&hv[size_t(c) * 16]);
+            a1 += wv * load8(&hv[size_t(c) * 16 + 8]);
+        }
+        store8(&o[size_t(r) * 16], a0);
+        store8(&o[size_t(r) * 16 + 8], a1);
+    }
+    float res[16];
+    for (int j = 0; j < V; ++j) {
+        const float* e = emb + size_t(j) * C;
+        v8 a0 = splat(0.f), a1 = a0;
+        for (int c = 0; c < C; ++c) {
+            const v8 ev = splat(e[c]);
+            a0 += load8(&o[size_t(c) * 16]) * ev;
+            a1 += load8(&o[size_t(c) * 16 + 8]) * ev;
+        }
+        store8(res, a0 / splat(8.f) + splat(bias[j]));
+        store8(res + 8, a1 / splat(8.f) + splat(bias[j]));
+        for (int k = 0; k < n; ++k) out[size_t(k) * V + j] = res[k];
+    }
+#else
+    std::vector<float> hv(static_cast<size_t>(C)), o(static_cast<size_t>(C));
+    for (int i = 0; i < n; ++i) {
+        for (int c = 0; c < C; ++c) hv[size_t(c)] = hh.ch(c)[size_t(idx[i])];
+        for (int r = 0; r < C; ++r) {
+            float a = obias[r];
+            for (int c = 0; c < C; ++c) a += ow[size_t(r) * C + c] * hv[size_t(c)];
+            o[size_t(r)] = a;
+        }
+        float* row = out + size_t(i) * V;
+        for (int j = 0; j < V; ++j) {
+            const float* e = emb + size_t(j) * C;
+            float a = 0.f;
+            for (int c = 0; c < C; ++c) a += o[size_t(c)] * e[c];
+            row[j] = a / 8.f + bias[j];
+        }
+    }
+#endif
+}
+
+}  // namespace
 
 void TileNet::project(const Act& hh, const std::vector<int>& idx, std::vector<float>& logits, Pool& pool) const {
     Pool::SerialBelow small(pool, idx.size(), 64);
@@ -792,22 +942,8 @@ void TileNet::project(const Act& hh, const std::vector<int>& idx, std::vector<fl
     logits.assign(size_t(n) * V, 0.f);
     const int blocks = (n + 15) / 16;
     pool.run(blocks, [&](int bi) {
-        std::vector<float> hv(static_cast<size_t>(C)), o(static_cast<size_t>(C));
-        for (int i = bi * 16; i < std::min(n, bi * 16 + 16); ++i) {
-            for (int c = 0; c < C; ++c) hv[size_t(c)] = hh.ch(c)[size_t(idx[size_t(i)])];
-            for (int r = 0; r < C; ++r) {
-                float a = obias[r];
-                for (int c = 0; c < C; ++c) a += ow[size_t(r) * C + c] * hv[size_t(c)];
-                o[size_t(r)] = a;
-            }
-            float* out = logits.data() + size_t(i) * V;
-            for (int j = 0; j < V; ++j) {
-                const float* e = emb + size_t(j) * C;
-                float a = 0.f;
-                for (int c = 0; c < C; ++c) a += o[size_t(c)] * e[c];
-                out[j] = a / 8.f + bias[j];
-            }
-        }
+        const int i0 = bi * 16;
+        projectBlock(hh, idx.data() + i0, std::min(16, n - i0), C, V, ow, obias, emb, bias, logits.data() + size_t(i0) * V);
     });
 }
 

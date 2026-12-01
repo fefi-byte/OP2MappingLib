@@ -2,6 +2,7 @@
 // mapgen_netz.skizze and mapgen_netz_waende.py).
 // Ported from fefi-byte's op2-codegen-editor (MIT, see THIRD-PARTY-NOTICES.md).
 #include "learned.hpp"
+#include "timing.hpp"
 #include "learned_extra.hpp"
 
 #include <algorithm>
@@ -304,8 +305,11 @@ std::pair<Grid<int32_t>, Grid<int32_t>> drawFromNet(const LearnedModel& m, const
         }
     };
     auto probabilities = [&]() {
-        m.sketch.run(h, w, wall.v.data(), ground.v.data(), zone.v.data(), lw, lb, pool);
-        m.sketch.run(h, w, wall.v.data(), ground.v.data(), none.v.data(), lw0, lb0, pool);
+        {
+            timing::Scope tm("net: sketch network");
+            m.sketch.run(h, w, wall.v.data(), ground.v.data(), zone.v.data(), lw, lb, pool);
+            m.sketch.run(h, w, wall.v.data(), ground.v.data(), none.v.data(), lw0, lb0, pool);
+        }
         double bias[5];
         mixBias(bias);
         float a[9], b[5];

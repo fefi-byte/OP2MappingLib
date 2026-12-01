@@ -2,6 +2,7 @@
 // finishing touches (Python: mapgen_netz._Maler, _Nacharbeit, karte).
 // Ported from fefi-byte's op2-codegen-editor (MIT, see THIRD-PARTY-NOTICES.md).
 #include "learned.hpp"
+#include "timing.hpp"
 #include "learned_extra.hpp"
 #include "canvas.hpp"
 
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -153,6 +155,7 @@ struct Painter {
                 a[size_t(y) * cw + x] = sw.at(cx0 + x, cy0 + y);
                 b[size_t(y) * cw + x] = sb.at(cx0 + x, cy0 + y);
             }
+        timing::Scope tm("net: sketch features");
         const nn::Act f = m.tiles.sketchFeatures(ch, cw, a.data(), b.data(), pool);
         for (int c = 0; c < f.c; ++c)
             for (int y = std::max(0, y0 - 2); y <= std::min(h - 1, y1 + 2); ++y)
@@ -188,6 +191,7 @@ struct Painter {
                 for (int c = 0; c < 4; ++c) p.ch(c)[dst] = pos.ch(c)[src];
                 for (int c = 0; c < s.c; ++c) s.ch(c)[dst] = sketchFeat.ch(c)[src];
             }
+        timing::Scope tm("net: tile network");
         win.feat = m.tiles.features(win.wh, win.ww, t.data(), p, s, pool);
         return win;
     }
@@ -198,7 +202,11 @@ struct Painter {
         for (size_t i = 0; i < cells.size(); ++i)
             idx[i] = (cells[i] / w - win.y0) * win.ww + (cells[i] % w - win.x0);
         std::vector<float> logits;
-        m.tiles.project(win.feat, idx, logits, pool);
+        {
+            timing::Scope tm("net: project");
+            m.tiles.project(win.feat, idx, logits, pool);
+        }
+        timing::Scope tm("net: softmax + weights");
         out.resize(cells.size() * size_t(V));
         pool.run(static_cast<int>(cells.size()), [&](int i) {
             double* p = &out[size_t(i) * V];
@@ -1009,13 +1017,19 @@ void decorate(Canvas& c, BlendMap& bm, const LearnedModel& m, const Params& p, M
 Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, const Sketch& sk, int quality,
                 nn::Pool& pool, const ProgressFn& progress) {
     Rng rng = stream(p.seed, 62);
+    std::optional<timing::Scope> stage;
+    stage.emplace("paint: setup");
     Painter painter(m, sk, p, pool, progress);
     const int w = painter.w, h = painter.h;
     Grid<int32_t> g(w, h, painter.open);
+    stage.emplace("paint: fill");
     painter.fill(g, rng, quality >= 2 ? 24 : 6, .95, [](int) { return false; }, 20, 0.0, .6);
     painter.done = .6;
+    stage.emplace("paint: patch");
     painter.patch(g, rng);
+    stage.emplace("paint: close gaps");
     if (p.coherence > 0) painter.closeGaps(g, rng);
+    stage.emplace("paint: walls (scraps, terraces)");
     painter.done = .75;
     const double density = std::clamp(p.mountainDensity, 0.0, 1.0);
     const int rest = p.coherence > 0 ? 24 : 10;
@@ -1029,12 +1043,15 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     }
     painter.done = .88;
     painter.dropScraps(g, rng, rest);
+    stage.emplace("paint: patch");
     painter.patch(g, rng, 8);
+    stage.emplace("paint: base pattern");
     if (painter.rock) painter.basePattern(g, rng);
     painter.done = .95;
     painter.check();
 
     // --- finishing
+    stage.emplace("finish: blend, objects, volcanoes");
     Canvas c(profile, w, h);
     for (size_t i = 0; i < g.v.size(); ++i) {
         const int t = m.vocabMapping[size_t(g.v[i])];
@@ -1095,6 +1112,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     const Grid<uint8_t>& cells = r.cells;
 
     // --- report (_bericht)
+    stage.emplace("finish: report, spawns");
     MountainReport& z = r.zones;
     zoneReport(cells, sk.plan, z);
     const Mask open = passableMask(cells);

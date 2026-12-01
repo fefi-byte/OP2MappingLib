@@ -1,6 +1,7 @@
 // C API of the learned map generator (om_mapgen_model_*, om_mapgen_generate_learned).
 #include "../handles.hpp"
 #include "learned.hpp"
+#include "timing.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -58,14 +59,23 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
         om::nn::Pool pool(threads);
         om::gen::ProgressFn fn;
         if (progress) fn = [&](double f) { return progress(f, user) == 0; };
-        om::gen::Sketch sk = om::gen::drawSketch(*model->model, p, pool, fn);
-        if (quality == OM_LEARNED_SKETCH) {
-            auto* r = new om_mapgen_result{};
-            r->result.sketchWall = std::move(sk.wall);
-            r->result.sketchGround = std::move(sk.ground);
-            return r;
+        om_mapgen_result* r = nullptr;
+        {
+            om::gen::timing::Scope all("total");
+            om::gen::Sketch sk = [&] {
+                om::gen::timing::Scope t("sketch");
+                return om::gen::drawSketch(*model->model, p, pool, fn);
+            }();
+            if (quality == OM_LEARNED_SKETCH) {
+                r = new om_mapgen_result{};
+                r->result.sketchWall = std::move(sk.wall);
+                r->result.sketchGround = std::move(sk.ground);
+            } else {
+                r = new om_mapgen_result{om::gen::paintMap(profile->profile, *model->model, p, sk, quality, pool, fn)};
+            }
         }
-        return new om_mapgen_result{om::gen::paintMap(profile->profile, *model->model, p, sk, quality, pool, fn)};
+        om::gen::timing::report("learned generator");
+        return r;
     } catch (const om::gen::Cancelled&) {
         om::setError(err, err_size, "cancelled");
     } catch (const std::exception& e) {

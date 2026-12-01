@@ -15,6 +15,7 @@
 //   TileNet    the tile of each open cell, given its neighbours and the sketch.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -66,13 +67,20 @@ public:
 
 private:
     void work(int id);
+    /// Claims the next item of round `round`; false when the round has none left
+    /// (or is over). Round and item share one atomic, so a late worker can
+    /// never take an item of a newer round with the old job.
+    bool claim(uint32_t round, int n, int& item);
     std::vector<std::thread> workers_;
     std::mutex m_;
-    std::condition_variable start_, done_;
-    const std::function<void(int)>* job_ = nullptr;
-    int n_ = 0, next_ = 0, busy_ = 0;
-    uint64_t round_ = 0;
-    bool stop_ = false;
+    std::condition_variable start_;
+    // Published before the round: job and item count.
+    std::atomic<const std::function<void(int)>*> job_{nullptr};
+    std::atomic<int> n_{0};
+    std::atomic<uint64_t> ticket_{0};   ///< round << 32 | next item
+    std::atomic<int> finished_{0};      ///< items done in the current round
+    std::atomic<int> sleepers_{0};
+    std::atomic<bool> stop_{false};
     bool serial_ = false;
 };
 
@@ -119,6 +127,9 @@ struct Conv {             ///< dense convolution, k x k, stride 1 (same padding)
     int cin = 0, cout = 0, k = 1, stride = 1;
     const float* w = nullptr;   ///< cout x cin x k x k
     const float* b = nullptr;
+    /// For the 1x1 and the stride-k case: w with each block of 4 output rows
+    /// interleaved, packed once at load (see gemm in net.cpp).
+    std::vector<float> packed;
     void load(const Weights& wt, const std::string& name, int in, int out, int kernel, int strideK = 1);
     Act operator()(const Act& x, Pool& pool) const;
 };
@@ -136,7 +147,7 @@ void groupNorm(Act& x, const float* gamma, const float* beta, Pool& pool);
 /// Exact GELU (erf form), in place.
 void gelu(Act& x, Pool& pool);
 /// Nearest-neighbour upsampling by 2, added onto `into` (into += up(x)).
-void addUp2(Act& into, const Act& x);
+void addUp2(Act& into, const Act& x, Pool& pool);
 
 /// The U-net body both networks share: v1 -> d1 -> h1 -> d2 -> h2, back up
 /// through u2/h3 and u1/v2, then GroupNorm.
