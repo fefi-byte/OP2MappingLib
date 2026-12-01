@@ -168,7 +168,9 @@ All of this leaves every map as it was (same hashes). 1024x512, fast, seed 3:
 512x512: 43.8 / 37.8 / 36.5 s, 529 / 547 / 548 MB (before 709 / 772 /
 756 MB); 256x256: 15.4 / 15.3 / 16.1 s, 215 / 232 / 267 MB (as before).
 Of the sketch of 1024x512 (about 20 s at 29 threads, before 30 s), the
-network rounds take 12 s and the world plan (`planWorld`) 5 s.
+network rounds take 12 s and the world plan (`planWorld`) 5 s; the world
+plan's valley and gorge search now runs on the pool and takes about 0.5 s
+(see "Speed on Windows" below).
 
 Quality with and without chunks (`tools/quality_learned`, fast, 4 spawns,
 8 threads; seeds 1-9 at 512x512, 1-12 at 256x256; figures per map):
@@ -319,11 +321,14 @@ What keeps it so (`src/mapgen/net.cpp`):
   independent outputs;
 - no fused multiply-add: the build turns floating-point contraction off
   (`-ffp-contract=off`; MSVC does not contract by default);
-- the vector paths (GCC/Clang vector types, with AVX2 and AVX-512 variants
-  chosen at run time on Linux; SSE2 intrinsics for MSVC) do exactly the
-  operations of the scalar code, which is also kept. Vectors run across
-  pixels or cells, never across the terms of one sum; `OM_NO_AVX512=1` turns
-  the AVX-512 variant off (for comparing);
+- the vector paths (GCC/Clang vector types; SSE2 intrinsics for MSVC) do
+  exactly the operations of the scalar code, which is also kept. Vectors run
+  across pixels or cells, never across the terms of one sum. AVX2 variants
+  are chosen at run time: GCC on Linux through `target_clones` (plus AVX-512
+  for the matrix product), Clang everywhere - also clang-cl for the Windows
+  DLL - through two copies of each hot function and a CPUID check. MSVC
+  stays on SSE2. `OM_NO_AVX512=1` and (Clang) `OM_NO_AVX2=1` turn the
+  variants off for comparing;
 - k x k convolutions run as one matrix product over shifted rows of the
   padded input, with the terms in the same (channel, ky, kx) order;
 - `exp`, `log` and `erf` are computed by the library, not taken from the C
