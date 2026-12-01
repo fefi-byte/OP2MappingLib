@@ -81,6 +81,7 @@ struct Painter {
     // spots are repaired and open areas filled chunk by chunk, non-neighbouring
     // chunks in parallel, each with its own random stream.
     int spotChunk = 0, fillChunk = 0;
+    int fillOverlap = 24;     ///< cells a fill chunk reaches into its neighbours
     uint64_t pieceKey = 0;    ///< counts the chunked calls, for their random streams
     // Lava rock (mapgen_netz_fels.Felsmaler): the plan per tile, the vocabulary's
     // rock/lava/seam tiles, the base patterns, and pair tables without a direct
@@ -353,15 +354,18 @@ struct Painter {
 
     /// fill over map chunks (fillChunk > 0): the open cells chunk by chunk,
     /// in four phases of chunks that do not touch, each phase's chunks in
-    /// parallel with their own random stream and a share of the threads; a chunk only
-    /// reopens its own cells, and sees the chunks painted before it. A chunk
-    /// reads at most rim + 3 cells beyond itself, less than a chunk, so the
+    /// parallel with their own random stream and a share of the threads. A
+    /// chunk works on itself grown by `fillOverlap` cells: it fills the open
+    /// cells there and may reopen dead ends there, also in the chunks painted
+    /// before it, so a wall reaching the seam can still be mended on both
+    /// sides. It reads at most overlap + rim + 3 cells beyond itself; chunks
+    /// of one phase lie a chunk apart (2 overlap + rim + 3 < chunk), so the
     /// result depends neither on the thread count nor on timing.
     template <class Fixed>
     void fillChunked(Grid<int32_t>& g, Rng& rng, int rounds, double temperature, Fixed fixed, int rim = 20,
                      double from = -1, double to = -1) {
-        const int S = fillChunk;
-        if (S <= 0 || rim + 3 >= S) {
+        const int S = fillChunk, M = fillOverlap;
+        if (S <= 0 || 2 * M + rim + 3 >= S) {
             fill(g, rng, rounds, temperature, fixed, rim, from, to);
             return;
         }
@@ -381,7 +385,8 @@ struct Painter {
                 timing::Mute mute;
                 nn::Pool own(std::max(1, pool.threads() / static_cast<int>(todo.size())));
                 const int c = todo[size_t(j)], cx = c % cw, cy = c / cw;
-                const Rect r{cx * S, cy * S, std::min(w, (cx + 1) * S), std::min(h, (cy + 1) * S)};
+                const Rect r{std::max(0, cx * S - M), std::max(0, cy * S - M), std::min(w, (cx + 1) * S + M),
+                             std::min(h, (cy + 1) * S + M)};
                 Rng cr = stream(seed, key + 1 + uint64_t(c));
                 fill(g, cr, rounds, temperature, [&](int q) {
                     const int x = q % w, y = q / w;
@@ -1164,12 +1169,14 @@ void decorate(Canvas& c, BlendMap& bm, const LearnedModel& m, const Params& p, M
 /// count): spots are repaired in 64-cell chunks once a side exceeds 128 cells
 /// (up to 128 x 128 the map stays one piece, as before), open areas are
 /// filled in 128-cell chunks once a side exceeds 256 cells.
-static void chunkSizes(int w, int h, int& spot, int& fill) {
-    const char* e = std::getenv("OM_MAPGEN_CHUNKS");   // measuring only: "spot,fill"
+static void chunkSizes(int w, int h, int& spot, int& fill, int& overlap) {
+    const char* e = std::getenv("OM_MAPGEN_CHUNKS");   // measuring only: "spot,fill[,overlap]"
     if (e && *e) {
         spot = std::atoi(e);
         const char* c = std::strchr(e, ',');
         fill = c ? std::atoi(c + 1) : 0;
+        const char* o = c ? std::strchr(c + 1, ',') : nullptr;
+        if (o) overlap = std::atoi(o + 1);
         return;
     }
     spot = std::max(w, h) > 128 ? 64 : 0;
@@ -1183,7 +1190,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     stage.emplace("paint: setup");
     Painter painter(m, sk, p, pool, progress);
     const int w = painter.w, h = painter.h;
-    chunkSizes(w, h, painter.spotChunk, painter.fillChunk);
+    chunkSizes(w, h, painter.spotChunk, painter.fillChunk, painter.fillOverlap);
     Grid<int32_t> g(w, h, painter.open);
     stage.emplace("paint: fill");
     painter.fillChunked(g, rng, quality >= 2 ? 24 : 6, .95, [](int) { return false; }, 20, 0.0, .6);

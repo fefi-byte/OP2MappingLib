@@ -97,10 +97,13 @@ independent work and the network never runs over the whole map at once
   scraps and drawing terraces) goes chunk by chunk in 128x128-cell chunks
   once a side is longer than 256 cells. The chunks are painted in four
   phases (chunk column and row even/odd); the chunks of one phase do not
-  touch, so they run in parallel. A chunk reopens only its own cells and
-  sees the chunks of earlier phases as fixed neighbours, so its border tiles
-  fit theirs; it reads at most 23 cells beyond itself (window rim 20,
-  rounded), less than the chunk between two chunks of the same phase.
+  touch, so they run in parallel. A chunk works on itself grown by 24 cells
+  (the overlap): it fills the open cells there and may reopen dead ends
+  there, also in chunks of earlier phases, which it otherwise sees as fixed
+  neighbours. So its border tiles fit theirs, and a wall that ends at the
+  seam can still be mended on both sides. A chunk reads at most 47 cells
+  beyond itself (overlap 24, window rim 20, rounded); two chunks of the same
+  phase lie a chunk (128 cells) apart, more than both their reaches.
 - **Repairs** (unknown tile pairs, holes in the sketched walls) go by spot as
   before, but grouped into 64x64-cell chunks (the chunk holding the centre of
   the spot's box) once a side is longer than 128 cells, again in four phases
@@ -122,8 +125,28 @@ independent work and the network never runs over the whole map at once
   128-cell chunks would run one chunk per phase, with a fifth more network
   work for the rims and no parallelism to win it back.
 
-`OM_MAPGEN_CHUNKS=spot,fill` (cell sizes, `0,0` = no chunks) overrides the
-sizes for measuring.
+`OM_MAPGEN_CHUNKS=spot,fill[,overlap]` (cell sizes, `0,0` = no chunks)
+overrides the sizes for measuring.
+
+Quality with and without chunks (`tools/quality_learned`, fast, 4 spawns,
+8 threads; seeds 1-9 at 512x512, 1-12 at 256x256; figures per map):
+
+| | unknown pairs | cliff pieces /10k cells | pieces under 30 cells | median piece |
+|---|---|---|---|---|
+| 256x256 one piece | 25.4 | 6.40 | 9.2 | 65.5 |
+| 256x256 repairs chunked | 20.4 | 6.46 | 10.0 | 65.0 |
+| 512x512 one piece | 79.6 | 5.08 | 19.7 | 85.4 |
+| 512x512 chunks, no overlap | 88.9 | 5.52 | 24.1 | 76.6 |
+| 512x512 chunks, overlap 24 | 80.9 | 5.18 | 23.0 | 85.9 |
+
+Passable, plateau and build ground share, connected start positions and
+tight mountains do not change. The extra unknown pairs and small cliff
+pieces do not gather at the seams (about as many lie within 4 cells of a
+chunk border as anywhere else); more likely the network seeing a chunk's
+window instead of the whole map (group norm statistics) makes walls a
+little more broken. The spread between seeds is large: per seed, overlap 24
+gives +0.10 +- 0.11 pieces per 10k cells and +3 +- 2 small pieces against
+one piece.
 
 ## Using it
 

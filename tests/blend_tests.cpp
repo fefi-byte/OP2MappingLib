@@ -736,7 +736,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(chunks[0] == chunks[1] && chunks[0] == chunks[2]);
-            CHECK(chunks[0] == "8d7f900334555576");
+            CHECK(chunks[0] == "56126f4e0d546fc9");
             om_mapgen_settings_free(f);
         }
         // Sketch only: no tiles, a sketch with walls.
