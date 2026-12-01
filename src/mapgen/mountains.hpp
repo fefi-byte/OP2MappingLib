@@ -19,6 +19,10 @@
 
 #include "op2maplib/op2maplib.h"
 
+namespace om::nn {
+class Pool;
+}
+
 namespace om::gen {
 
 /// Cells the world reaches beyond the map on every side (WELT_RAND).
@@ -53,7 +57,7 @@ inline bool mountainsWanted(const Params& p) { return p.mountains > 0 || p.plate
 /// cells that stay free (volcanoes, clearings).
 MountainPlan planMountains(const Params& p, const Mask& blocked);
 /// welt_plan: the same on the larger world (kWorldMargin more on every side).
-MountainPlan planWorld(const Params& p, const Mask& blocked);
+MountainPlan planWorld(const Params& p, const Mask& blocked, nn::Pool* pool = nullptr);
 /// BergPlan.ausschneiden: the map's cutout of a world plan.
 MountainPlan cutOutPlan(const MountainPlan& world, int w, int h);
 

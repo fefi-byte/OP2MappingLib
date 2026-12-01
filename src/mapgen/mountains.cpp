@@ -1,12 +1,16 @@
 // Mountains, gorges, plateaus and valleys (Python: mapgen_berge.py).
 // Ported from fefi-byte's op2-codegen-editor (MIT, see THIRD-PARTY-NOTICES.md).
 #include "mountains.hpp"
+#include "net.hpp"
+#include "timing.hpp"
 
 #include "../blend.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <functional>
+#include <optional>
 
 namespace om::gen {
 
@@ -70,6 +74,14 @@ void paste(Grid<T>& dst, const Grid<T>& src, int x0, int y0) {
 }
 
 /// numpy.quantile with linear interpolation.
+/// f(0) .. f(n - 1), on the pool if there is one.
+void parallelFor(nn::Pool* pool, int n, const std::function<void(int)>& f) {
+    if (pool)
+        pool->run(n, f);
+    else
+        for (int i = 0; i < n; ++i) f(i);
+}
+
 double quantile(std::vector<double> v, double q) {
     if (v.empty()) return std::numeric_limits<double>::infinity();
     std::sort(v.begin(), v.end());
@@ -243,9 +255,10 @@ struct CutPlan {
 };
 
 /// _plane_berge
-void planRanges(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeCells) {
+void planRanges(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeCells, nn::Pool* pool) {
     const int w = freeCells.w, h = freeCells.h, R = kWorldMargin;
     const Sym sym = p.symmetry;
+    std::optional<timing::Scope> tm(std::in_place, "world: ranges, noise");
     Floats X(w, h), Y(w, h);
     {
         const Floats a = cellNoise(h, w, rng, 16), b = cellNoise(h, w, rng, 8);
@@ -313,56 +326,100 @@ void planRanges(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeC
     };
     Mask raw = above(open);
     Mask keep = open;
+    tm.emplace("world: valley/gorge search");
 
     // Put valleys and gorges where they cut through the most mountain.
     std::vector<CutPlan> cuts;
     std::vector<bool> kinds;
     for (int i = 0; i < p.valleys; ++i) kinds.push_back(true);
     for (int i = 0; i < p.gorges; ++i) kinds.push_back(false);
-    Floats uu(w, h), vv(w, h), d(w, h);
+    // Each chain: 18 places for the cut. The fields of all places are worked
+    // out in parallel (row bands), the random draws and the choice stay in
+    // order; the winner's fields are computed again (the same bits).
+    constexpr int kSteps = 18, kBand = 16;
+    const int bands = (h + kBand - 1) / kBand;
+    struct StepStat {
+        double far;
+        int left, right;
+    };
+    std::vector<StepStat> stat(size_t(kSteps) * bands);
+    const auto across = [](const Chain& k, double c, double sn, int x, int y) { return -(x - k.cx) * sn + (y - k.cy) * c; };
+    const auto along = [](const Chain& k, double c, double sn, int x, int y) { return (x - k.cx) * c + (y - k.cy) * sn; };
+    // d of one cell; far from the chain (|vv| >= 2.4 wid) it is 1e9.
+    const auto cutDist = [](const Chain& k, double uu, double vv, double place, double ph) {
+        if (!(std::abs(vv) < k.wid * 2.4)) return 1e9;
+        return uu - place - 4 * std::sin(vv / 9 + ph) - 2 * std::sin(vv / 5 - ph);
+    };
     for (const bool valley : kinds) {
         const double half = valley ? kValleyHalf : kGorgeHalf;
         bool have = false;
-        double bestNote = 0;
-        CutPlan best;
-        for (const Chain& k : chains) {
+        double bestNote = 0, bestPh = 0;
+        int bestChain = 0, bestStep = 0;
+        for (size_t ci = 0; ci < chains.size(); ++ci) {
+            const Chain& k = chains[ci];
             const double c = std::cos(k.angle), sn = std::sin(k.angle);
-            for (int y = 0; y < h; ++y)
-                for (int x = 0; x < w; ++x) {
-                    uu.at(x, y) = (x - k.cx) * c + (y - k.cy) * sn;
-                    vv.at(x, y) = -(x - k.cx) * sn + (y - k.cy) * c;
-                }
             const double ph = rng.uniform(0, 2 * kPi);
-            for (int step = 0; step < 18; ++step) {
+            parallelFor(pool, kSteps * bands, [&](int job) {
+                const int step = job / bands, band = job % bands;
                 const double place = (-.85 + 1.7 * step / 17.0) * k.len;
-                for (size_t i = 0; i < d.v.size(); ++i) {
-                    const double dv = uu.v[i] - place - 4 * std::sin(vv.v[i] / 9 + ph) - 2 * std::sin(vv.v[i] / 5 - ph);
-                    d.v[i] = std::abs(vv.v[i]) < k.wid * 2.4 ? dv : 1e9;
-                }
+                StepStat st{1e9, 0, 0};
+                for (int y = band * kBand; y < std::min(h, (band + 1) * kBand); ++y)
+                    for (int x = 0; x < w; ++x) {
+                        const size_t i = size_t(y) * w + x;
+                        bool sole = false;
+                        for (const CutPlan& s : cuts) sole = sole || s.sole.v[i];
+                        const bool counted = raw.v[i] && onMap.v[i];
+                        if (!sole && !counted) continue;
+                        const double d = cutDist(k, along(k, c, sn, x, y), across(k, c, sn, x, y), place, ph);
+                        if (sole) st.far = std::min(st.far, std::abs(d));
+                        if (counted) {
+                            st.left += d < -half && d > -half - 10;
+                            st.right += d > half && d < half + 10;
+                        }
+                    }
+                stat[size_t(job)] = st;
+            });
+            for (int step = 0; step < kSteps; ++step) {
                 double far = 1e9;
-                for (const CutPlan& s : cuts)
-                    for (size_t i = 0; i < d.v.size(); ++i)
-                        if (s.sole.v[i]) far = std::min(far, std::abs(d.v[i]));
+                int left = 0, right = 0;
+                for (int b = 0; b < bands; ++b) {
+                    const StepStat& st = stat[size_t(step) * bands + b];
+                    far = std::min(far, st.far);
+                    left += st.left;
+                    right += st.right;
+                }
                 if (far < half + 12) continue;
                 // Mountain has to remain on both sides.
-                int left = 0, right = 0;
-                for (size_t i = 0; i < d.v.size(); ++i) {
-                    if (!raw.v[i] || !onMap.v[i]) continue;
-                    left += d.v[i] < -half && d.v[i] > -half - 10;
-                    right += d.v[i] > half && d.v[i] < half + 10;
-                }
                 const double note = std::min(left, right) * rng.uniform(.8, 1.0);
                 if (!have || note > bestNote) {
                     have = true;
                     bestNote = note;
-                    best.valley = valley;
-                    best.d = d;
-                    best.vv = vv;
-                    best.half = half;
-                    best.sole = Mask(w, h);
-                    for (size_t i = 0; i < d.v.size(); ++i) best.sole.v[i] = std::abs(d.v[i]) < 1.5;
+                    bestChain = int(ci);
+                    bestStep = step;
+                    bestPh = ph;
                 }
             }
+        }
+        CutPlan best;
+        if (have) {
+            const Chain& k = chains[size_t(bestChain)];
+            const double c = std::cos(k.angle), sn = std::sin(k.angle);
+            const double place = (-.85 + 1.7 * bestStep / 17.0) * k.len;
+            best.valley = valley;
+            best.half = half;
+            best.d = Floats(w, h);
+            best.vv = Floats(w, h);
+            best.sole = Mask(w, h);
+            parallelFor(pool, bands, [&](int band) {
+                for (int y = band * kBand; y < std::min(h, (band + 1) * kBand); ++y)
+                    for (int x = 0; x < w; ++x) {
+                        const size_t i = size_t(y) * w + x;
+                        const double vv = across(k, c, sn, x, y);
+                        best.vv.v[i] = vv;
+                        best.d.v[i] = cutDist(k, along(k, c, sn, x, y), vv, place, bestPh);
+                        best.sole.v[i] = std::abs(best.d.v[i]) < 1.5;
+                    }
+            });
         }
         if (!have || bestNote < 40) continue;
         for (size_t i = 0; i < keep.v.size(); ++i) keep.v[i] = keep.v[i] && std::abs(best.d.v[i]) > best.half;
@@ -370,6 +427,7 @@ void planRanges(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeC
         // What the cut removes is added elsewhere, the share stays.
         raw = above(keep);
     }
+    tm.emplace("world: tidy, necks");
     Mask m = tidy(mirrored(raw, sym), 90);
     // Close narrow bays, take off thin necks and spurs: the walls of both sides
     // overlap there and the mountain leaks.
@@ -378,6 +436,7 @@ void planRanges(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeC
     m = mirrored(tidy(m, 90), sym);
     if (!m.any()) return;
     plan.terraces.push_back(m);
+    tm.emplace("world: terraces");
     Floats g(w, h);
     for (size_t i = 0; i < g.v.size(); ++i) g.v[i] = f.v[i] + .5 * tilt.v[i];
     for (int t = 0; t < 7; ++t) {
@@ -408,6 +467,7 @@ void planRanges(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeC
         plan.terraces.push_back(n);
     }
 
+    tm.emplace("world: cut areas");
     Mask baseHalf(w, h, 1);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
@@ -439,6 +499,7 @@ void planRanges(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeC
 /// _plane_hochebenen: plateaus apart from mountains, valleys and blocked cells.
 void planPlateaus(MountainPlan& plan, const Params& p, Rng& rng, const Mask& freeCells) {
     const int w = freeCells.w, h = freeCells.h, R = kWorldMargin;
+    timing::Scope tm("world: plateaus");
     Mask blocked = dilate4(freeCells, 7);
     if (!plan.terraces.empty()) orWith(blocked, dilate4(plan.terraces[0], 9));
     for (const auto* list : {&plan.valleys, &plan.gorges})
@@ -509,7 +570,7 @@ MountainPlan planMountains(const Params& p, const Mask& blocked) {
     return cutOutPlan(planWorld(p, blocked), p.width, p.height);
 }
 
-MountainPlan planWorld(const Params& p, const Mask& blocked) {
+MountainPlan planWorld(const Params& p, const Mask& blocked, nn::Pool* pool) {
     MountainPlan plan;
     if (!mountainsWanted(p)) return plan;
     const int R = kWorldMargin, h = p.height + 2 * R, w = p.width + 2 * R;
@@ -518,7 +579,7 @@ MountainPlan planWorld(const Params& p, const Mask& blocked) {
     Mask freeCells(w, h, 0);
     if (blocked.w == p.width && blocked.h == p.height) paste(freeCells, blocked, R, R);
     freeCells = mirrored(freeCells, p.symmetry);
-    if (p.mountains > 0) planRanges(plan, p, rng, freeCells);
+    if (p.mountains > 0) planRanges(plan, p, rng, freeCells, pool);
     planPlateaus(plan, p, rng, freeCells);
     return plan;
 }

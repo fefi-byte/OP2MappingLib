@@ -696,7 +696,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     if (p.coherence > 0) p.mountainSpread = true;
     Rng rng = stream(p.seed, 60);
     std::optional<timing::Scope> part(std::in_place, "sketch: world plan, zones");
-    const MountainPlan world = planWorld(p, Mask());
+    const MountainPlan world = planWorld(p, Mask(), &pool);
     const Grid<int8_t> z = worldZones(p, world);
     Grid<int32_t> raster = zoneRaster(z, p, rng);
     Grid<int32_t> ground0 = mountainGround(raster, rng);
