@@ -1,0 +1,14 @@
+{
+  "description": "Learned map generator golden map painted in map chunks (a side over 256 cells: open areas filled in 128-cell chunks, repairs in 64-cell chunks): template 'learned' with all additions, 320x64, seed 3, 2 spawns, quality 1 (fast), any thread count. Hash as in mapgen_learned.json.",
+  "profile": "profiles/op2.json",
+  "model": "profiles/op2-net.bin",
+  "template": "learned",
+  "settings": {
+    "width": 320,
+    "height": 64,
+    "spawns": 2
+  },
+  "seed": 3,
+  "quality": 1,
+  "fnv1a64": "8d7f900334555576"
+}

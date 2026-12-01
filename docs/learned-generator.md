@@ -87,6 +87,44 @@ Steps (`src/mapgen/learned_sketch.cpp`, `learned_tiles.cpp`, `learned_extra.cpp`
 Quality levels: *sketch* stops after step 4 (for a quick preview), *fast*
 paints in 6 rounds, *good* in 24 (fewer odd spots, about 1.5x slower).
 
+## Large maps: painting in chunks
+
+On large maps the painting runs in map chunks, so that the threads have
+independent work and the network never runs over the whole map at once
+(`src/mapgen/learned_tiles.cpp`, `chunkSizes`, `fillChunked`, `forSpots`):
+
+- **Filling** (the first painting, and the repainting after dropping wall
+  scraps and drawing terraces) goes chunk by chunk in 128x128-cell chunks
+  once a side is longer than 256 cells. The chunks are painted in four
+  phases (chunk column and row even/odd); the chunks of one phase do not
+  touch, so they run in parallel. A chunk reopens only its own cells and
+  sees the chunks of earlier phases as fixed neighbours, so its border tiles
+  fit theirs; it reads at most 23 cells beyond itself (window rim 20,
+  rounded), less than the chunk between two chunks of the same phase.
+- **Repairs** (unknown tile pairs, holes in the sketched walls) go by spot as
+  before, but grouped into 64x64-cell chunks (the chunk holding the centre of
+  the spot's box) once a side is longer than 128 cells, again in four phases
+  of chunks that do not touch. A spot that reaches too close to a chunk of
+  the same phase runs at the end, alone. The seams between chunks get no
+  special treatment beyond that: the repairs that follow the filling see
+  the whole map and fix unknown pairs across chunk borders like anywhere else.
+- Every chunk draws from a random stream of its own (seed, call, chunk), and
+  the chunk layout follows the map size only, never the thread count or the
+  CPU. Each chunk gets a share of the threads; the network gives the same
+  numbers on any thread count. So the map stays the same for any thread
+  count (`tests/vectors/mapgen_learned_chunks.json`, 320x64, checked with
+  1, 3 and 29 threads).
+- Maps up to 128x128 stay one piece and are the same maps as before the
+  chunks (the golden maps of 64x64 and 128x128 are unchanged). Small maps
+  gain little from chunks (the repairs are a third of the time, the chunks of
+  a 128x128 map would be four), and the editor's tests keep their hashes.
+  Up to 256x256 only the repairs are chunked: a 256x256 map filled in
+  128-cell chunks would run one chunk per phase, with a fifth more network
+  work for the rims and no parallelism to win it back.
+
+`OM_MAPGEN_CHUNKS=spot,fill` (cell sizes, `0,0` = no chunks) overrides the
+sizes for measuring.
+
 ## Using it
 
 ```c
@@ -207,7 +245,8 @@ tests) times one map through the C API:
 
 The map depends only on profile, model, settings and seed — not on the
 platform, compiler or thread count (`tests/vectors/mapgen_learned.json`,
-`mapgen_learned_full.json`). The additions in `learned_extra.cpp` are plain
+`mapgen_learned_full.json`, `mapgen_learned_chunks.json`; the chunks above
+follow the map size only). The additions in `learned_extra.cpp` are plain
 scalar code in one fixed order, with the library's own `exp` and `log`.
 What keeps it so (`src/mapgen/net.cpp`):
 

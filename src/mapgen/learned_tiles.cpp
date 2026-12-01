@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -349,6 +351,47 @@ struct Painter {
         }
     }
 
+    /// fill over map chunks (fillChunk > 0): the open cells chunk by chunk,
+    /// in four phases of chunks that do not touch, each phase's chunks in
+    /// parallel with their own random stream and a share of the threads; a chunk only
+    /// reopens its own cells, and sees the chunks painted before it. A chunk
+    /// reads at most rim + 3 cells beyond itself, less than a chunk, so the
+    /// result depends neither on the thread count nor on timing.
+    template <class Fixed>
+    void fillChunked(Grid<int32_t>& g, Rng& rng, int rounds, double temperature, Fixed fixed, int rim = 20,
+                     double from = -1, double to = -1) {
+        const int S = fillChunk;
+        if (S <= 0 || rim + 3 >= S) {
+            fill(g, rng, rounds, temperature, fixed, rim, from, to);
+            return;
+        }
+        const uint64_t key = (++pieceKey) << 20;
+        const int cw = (w + S - 1) / S, ch = (h + S - 1) / S;
+        std::vector<uint8_t> has(size_t(cw) * ch, 0);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                if (g.v[size_t(y) * w + x] == open) has[size_t(y / S) * cw + x / S] = 1;
+        for (int phase = 0; phase < 4; ++phase) {
+            std::vector<int> todo;
+            for (int cy = 0; cy < ch; ++cy)
+                for (int cx = 0; cx < cw; ++cx)
+                    if ((cy % 2) * 2 + cx % 2 == phase && has[size_t(cy) * cw + cx]) todo.push_back(cy * cw + cx);
+            check();
+            pool.run(static_cast<int>(todo.size()), [&](int j) {
+                timing::Mute mute;
+                nn::Pool own(std::max(1, pool.threads() / static_cast<int>(todo.size())));
+                const int c = todo[size_t(j)], cx = c % cw, cy = c / cw;
+                const Rect r{cx * S, cy * S, std::min(w, (cx + 1) * S), std::min(h, (cy + 1) * S)};
+                Rng cr = stream(seed, key + 1 + uint64_t(c));
+                fill(g, cr, rounds, temperature, [&](int q) {
+                    const int x = q % w, y = q / w;
+                    return x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 || fixed(q);
+                }, rim, -1, -1, r, &own);
+            });
+            if (from >= 0) done = from + (to - from) * (phase + 1) / 4;
+        }
+    }
+
     /// falsch: cells with a neighbour pair no training map has, inside [x0, x1) x [y0, y1).
     Mask wrong(const Grid<int32_t>& g, int x0 = 0, int y0 = 0, int x1 = -1, int y1 = -1) const {
         if (x1 < 0) { x1 = w; y1 = h; }
@@ -410,7 +453,8 @@ struct Painter {
     /// chunks the spots go by chunk (the one holding the box's centre): four
     /// phases of chunks that do not touch, each phase's chunks in parallel,
     /// each chunk's spots in order with the chunk's own random stream (seed,
-    /// call, chunk) and a serial pool. A spot reaches at most `reach` cells
+    /// call, chunk) and a share of the threads (the network gives the same
+    /// numbers on any thread count). A spot reaches at most `reach` cells
     /// beyond its box (reading and writing); one that would come too close to
     /// a chunk of the same phase runs last, alone. So the result depends
     /// neither on the thread count nor on timing.
@@ -440,7 +484,7 @@ struct Painter {
             check();
             pool.run(static_cast<int>(todo.size()), [&](int j) {
                 timing::Mute mute;
-                nn::Pool own(1);
+                nn::Pool own(std::max(1, pool.threads() / static_cast<int>(todo.size())));
                 const int c = todo[size_t(j)];
                 Rng r = stream(seed, key + 1 + uint64_t(c));
                 for (int i : per[size_t(c)]) run(list[size_t(i)], r, &own);
@@ -612,7 +656,7 @@ struct Painter {
             for (size_t i = 0; i < nah.v.size(); ++i) nah.v[i] = oldNah.v[i] && !mm.v[i] && nah.v[i];
             if (x1 >= 0) sketchChanged(x0, y0, x1, y1);
             for (size_t i = 0; i < mm.v.size(); ++i) if (mm.v[i]) g.v[i] = open;
-            fill(g, rng, 5, .8, [&](int c) { return !mm.v[size_t(c)]; });
+            fillChunked(g, rng, 5, .8, [&](int c) { return !mm.v[size_t(c)]; });
         }
         masks();
     }
@@ -732,7 +776,7 @@ struct Painter {
                 if (wall.v[i] && !painted.v[i]) mm.v[i] = 0;
                 if (mm.v[i]) g.v[i] = open;
             }
-            fill(g, rng, 10, .9, [&](int c) { return !mm.v[size_t(c)]; });
+            fillChunked(g, rng, 10, .9, [&](int c) { return !mm.v[size_t(c)]; });
         }
     }
 };
@@ -1116,6 +1160,22 @@ void decorate(Canvas& c, BlendMap& bm, const LearnedModel& m, const Params& p, M
 
 }  // namespace
 
+/// Map chunks of the painting, from the map size only (never from the thread
+/// count): spots are repaired in 64-cell chunks once a side exceeds 128 cells
+/// (up to 128 x 128 the map stays one piece, as before), open areas are
+/// filled in 128-cell chunks once a side exceeds 256 cells.
+static void chunkSizes(int w, int h, int& spot, int& fill) {
+    const char* e = std::getenv("OM_MAPGEN_CHUNKS");   // measuring only: "spot,fill"
+    if (e && *e) {
+        spot = std::atoi(e);
+        const char* c = std::strchr(e, ',');
+        fill = c ? std::atoi(c + 1) : 0;
+        return;
+    }
+    spot = std::max(w, h) > 128 ? 64 : 0;
+    fill = std::max(w, h) > 256 ? 128 : 0;
+}
+
 Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, const Sketch& sk, int quality,
                 nn::Pool& pool, const ProgressFn& progress) {
     Rng rng = stream(p.seed, 62);
@@ -1123,9 +1183,10 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     stage.emplace("paint: setup");
     Painter painter(m, sk, p, pool, progress);
     const int w = painter.w, h = painter.h;
+    chunkSizes(w, h, painter.spotChunk, painter.fillChunk);
     Grid<int32_t> g(w, h, painter.open);
     stage.emplace("paint: fill");
-    painter.fill(g, rng, quality >= 2 ? 24 : 6, .95, [](int) { return false; }, 20, 0.0, .6);
+    painter.fillChunked(g, rng, quality >= 2 ? 24 : 6, .95, [](int) { return false; }, 20, 0.0, .6);
     painter.done = .6;
     stage.emplace("paint: patch");
     painter.patch(g, rng);
@@ -1151,6 +1212,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     if (painter.rock) painter.basePattern(g, rng);
     painter.done = .95;
     painter.check();
+    const double unknownPairs = double(painter.wrongCount(g, 0, 0, w, h));
 
     // --- finishing
     stage.emplace("finish: blend, objects, volcanoes");
@@ -1278,6 +1340,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     r.spawns = pickSpawns(forSpawns, p, rng);
     const double cellsAll = double(w) * h;
     r.passableShare = double(open.count()) / cellsAll;
+    r.unknownPairs = unknownPairs;
     r.connected = connected(cells, r.spawns);
     size_t cliff = 0;
     for (uint8_t ct : cells.v) cliff += isCliff(ct);

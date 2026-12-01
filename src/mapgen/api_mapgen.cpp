@@ -242,6 +242,7 @@ OM_API double OM_CALL om_mapgen_stat(const om_mapgen_result* result, const char*
     if (k == "details") return r.detailShare;
     if (k == "rivers") return r.riverShare;
     if (k == "connected") return r.connected ? 1 : 0;
+    if (k == "unknown_pairs") return r.unknownPairs;
     const auto& z = r.zones;
     if (k == "mountains") return z.mountains;
     if (k == "mountains_leaky") return z.leaky;

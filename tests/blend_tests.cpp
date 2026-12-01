@@ -708,6 +708,37 @@ int main(int argc, char** argv) {
             }
             om_mapgen_settings_free(f);
         }
+        // Painted in map chunks (a side over 256 cells: 128-cell fill chunks,
+        // 64-cell repair chunks; tests/vectors/mapgen_learned_chunks.json):
+        // the same map for any thread count.
+        {
+            om_mapgen_settings* f = om_mapgen_settings_create("learned");
+            om_mapgen_set(f, "width", 320);
+            om_mapgen_set(f, "height", 64);
+            om_mapgen_set(f, "spawns", 2);
+            om_mapgen_set_seed(f, 3);
+            const int threads[] = {1, 3, 29};
+            std::string chunks[3];
+            for (int i = 0; i < 3 && m; ++i) {
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, f, OM_LEARNED_FAST, threads[i], nullptr, nullptr,
+                                                                 err, sizeof err);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                std::vector<uint16_t> t(320 * 64);
+                om_mapgen_get_tiles(r, t.data(), 320 * 64);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx",
+                              static_cast<unsigned long long>(hashGrid(std::vector<int>(t.begin(), t.end()))));
+                chunks[i] = hx;
+                if (i == 0)
+                    std::printf("  chunks 320x64: passable %.3f, unknown pairs %.0f, hash %s\n", om_mapgen_stat(r, "passable"),
+                                om_mapgen_stat(r, "unknown_pairs"), hx);
+                om_mapgen_result_free(r);
+            }
+            CHECK(chunks[0] == chunks[1] && chunks[0] == chunks[2]);
+            CHECK(chunks[0] == "8d7f900334555576");
+            om_mapgen_settings_free(f);
+        }
         // Sketch only: no tiles, a sketch with walls.
         om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH, 0, nullptr, nullptr, err, sizeof err);
         CHECK(r != nullptr && om_mapgen_width(r) == 0);

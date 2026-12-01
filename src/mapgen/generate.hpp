@@ -23,6 +23,7 @@ struct Result {
     std::vector<Point> volcanoes;
     std::vector<std::vector<Point>> lavaZones; ///< lava-possible cells, per volcano or lava valley
     double passableShare = 0, plateauShare = 0, detailShare = 0, riverShare = 0;
+    double unknownPairs = 0;                   ///< learned generator: cells in a tile pair no training map has (after painting)
     bool connected = true;                     ///< all spawns reachable from each other
     std::vector<double> familyShare;           ///< per profile ground
     std::array<int, 5> featureReport{};        ///< per FeatKind: cliff cells (clearings: count)

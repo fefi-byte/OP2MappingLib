@@ -538,7 +538,9 @@ OM_API int OM_CALL om_mapgen_lava_zone_cells(const om_mapgen_result* result, int
  * "plateaus_unreachable", "build" (share of the map that is building ground:
  * covered by a free, reachable 7x7 square), "build_mountain", "build_plateau",
  * "build_valley", "build_gorge" (building ground share per zone, -1 if the map
- * has no such zone), "gorges", "gorges_passable". 0 for an unknown key.
+ * has no such zone), "gorges", "gorges_passable". The learned generator adds
+ * "unknown_pairs" (cells in a tile pair no training map has, after painting).
+ * 0 for an unknown key.
  */
 OM_API double OM_CALL om_mapgen_stat(const om_mapgen_result* result, const char* key);
 /** Share of the map covered by a profile ground (by the ground of its tiles). */

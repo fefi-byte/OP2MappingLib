@@ -100,4 +100,7 @@ if(OP2MAPLIB_BUILD_TESTS)
     # Timing of the learned generator (not a test): bench_learned profiles/op2.json 256 256
     add_executable(bench_learned tools/bench_learned.cpp)
     target_link_libraries(bench_learned PRIVATE op2maplib)
+    # Quality figures (not a test): quality_learned profiles/op2.json 512 512 3
+    add_executable(quality_learned tools/quality_learned.cpp)
+    target_link_libraries(quality_learned PRIVATE op2maplib)
 endif()
