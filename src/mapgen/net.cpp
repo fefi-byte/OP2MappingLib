@@ -15,6 +15,13 @@
 #if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86_FP))) || defined(OM_FORCE_SSE)
 #include <emmintrin.h>
 #endif
+#if defined(__clang__) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 
 namespace om::nn {
 
@@ -394,6 +401,51 @@ namespace {
 #define OM_HOT
 #endif
 
+// Clang (also clang-cl for Windows, where target_clones is not available):
+// each hot function is built twice, with and without AVX2, and haveAvx2()
+// picks one on the first call. OM_NO_AVX2=1 forces the plain variant.
+#if defined(__clang__) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && \
+    !defined(OM_NO_DISPATCH)
+#define OM_DISPATCH 1
+bool haveAvx2() {
+    static const bool v = [] {
+        if (const char* e = std::getenv("OM_NO_AVX2"); e && *e && *e != '0') return false;
+        unsigned r[4];
+        auto cpuid = [&r](unsigned leaf) {
+#if defined(_MSC_VER)
+            int q[4];
+            __cpuidex(q, int(leaf), 0);
+            for (int i = 0; i < 4; ++i) r[i] = unsigned(q[i]);
+#else
+            __cpuid_count(leaf, 0, r[0], r[1], r[2], r[3]);
+#endif
+        };
+        cpuid(0);
+        if (r[0] < 7) return false;
+        cpuid(1);
+        if (!(r[2] & (1u << 27)) || !(r[2] & (1u << 28))) return false;   // OSXSAVE, AVX
+        unsigned lo, hi;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        (void)hi;
+        if ((lo & 6u) != 6u) return false;   // the system saves xmm and ymm
+        cpuid(7);
+        return (r[1] & (1u << 5)) != 0;   // AVX2
+    }();
+    return v;
+}
+#define OM_INL inline __attribute__((always_inline))
+/// OM_HOT_FN(ret, name, (params), (args)) { body }: name() calls the AVX2 or
+/// the plain copy of body.
+#define OM_HOT_FN(ret, name, params, args)                                                          \
+    OM_INL ret name##Body params;                                                                    \
+    __attribute__((target("avx2"), noinline)) ret name##Avx2 params { return name##Body args; }     \
+    __attribute__((noinline)) ret name##Base params { return name##Body args; }                      \
+    ret name params { return haveAvx2() ? name##Avx2 args : name##Base args; }                       \
+    OM_INL ret name##Body params
+#else
+#define OM_HOT_FN(ret, name, params, args) OM_HOT ret name params
+#endif
+
 constexpr int kCoTask = 48;    // output channels per task (a multiple of kG)
 constexpr int kPTask = 512;    // pixels per task
 
@@ -553,8 +605,10 @@ bool haveAvx512() {
 /// Register blocks of gemm: rows [co0, co1) x pixels [p0, p1); co0 is a
 /// multiple of kG. Wp holds the weights of each block of kG rows interleaved:
 /// Wp[(blk * jn + j) * kG + r]; rows past the last full block use W.
-OM_HOT void gemmBlock(int co0, int co1, int p0, int p1, int jn, const float* W, const float* Wp, const float* b,
-                      const float* const* rows, int P, float* out) {
+OM_HOT_FN(void, gemmBlock,
+          (int co0, int co1, int p0, int p1, int jn, const float* W, const float* Wp, const float* b,
+           const float* const* rows, int P, float* out),
+          (co0, co1, p0, p1, jn, W, Wp, b, rows, P, out)) {
 #ifdef OM_VEC
     const int coFull = co0 + (co1 - co0) / kG * kG;
     int ps = p0;
@@ -584,7 +638,8 @@ OM_HOT void gemmBlock(int co0, int co1, int p0, int p1, int jn, const float* W, 
 }
 
 /// Depthwise 5x5 of one channel over its zero-padded plane; terms in (ky, kx) order.
-OM_HOT void dwChannel(const float* s, float* o, const float* k, float bias, int H, int W, int pw) {
+OM_HOT_FN(void, dwChannel, (const float* s, float* o, const float* k, float bias, int H, int W, int pw),
+          (s, o, k, bias, H, W, pw)) {
     for (int y = 0; y < H; ++y) {
         int xs = 0;
 #ifdef OM_VEC
@@ -712,7 +767,7 @@ namespace {
 
 /// Sum of n floats in a fixed order: 8 lanes (element i goes to lane i % 8),
 /// then the lanes in order. Vectorises, and gives the same bits everywhere.
-OM_HOT double laneSum(const float* v, size_t n, double centre) {
+OM_HOT_FN(double, laneSum, (const float* v, size_t n, double centre), (v, n, centre)) {
     double lane[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     size_t i = 0;
     for (; i + 8 <= n; i += 8)
@@ -723,7 +778,7 @@ OM_HOT double laneSum(const float* v, size_t n, double centre) {
     return s;
 }
 
-OM_HOT double laneSquares(const float* v, size_t n, double mean) {
+OM_HOT_FN(double, laneSquares, (const float* v, size_t n, double mean), (v, n, mean)) {
     double lane[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     size_t i = 0;
     for (; i + 8 <= n; i += 8)
@@ -800,7 +855,7 @@ inline float geluOne(float x) {
 }
 
 #ifdef OM_VEC
-OM_HOT void geluRow(float* s, size_t n) {
+OM_HOT_FN(void, geluRow, (float* s, size_t n), (s, n)) {
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
         const v8 x = load8(s + i);
@@ -1006,8 +1061,10 @@ namespace {
 
 /// project for cells [i0, i0 + n), n <= 16: the same sums as the scalar loop
 /// below (c in order, no fused multiply-add), only 16 cells side by side.
-OM_HOT void projectBlock(const Act& hh, const int* idx, int n, int C, int V, const float* ow, const float* obias,
-                         const float* emb, const float* bias, float* out) {
+OM_HOT_FN(void, projectBlock,
+          (const Act& hh, const int* idx, int n, int C, int V, const float* ow, const float* obias, const float* emb,
+           const float* bias, float* out),
+          (hh, idx, n, C, V, ow, obias, emb, bias, out)) {
 #ifdef OM_VEC
     std::vector<float> hv(size_t(C) * 16, 0.f), o(size_t(C) * 16);
     for (int c = 0; c < C; ++c)
