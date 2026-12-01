@@ -298,6 +298,32 @@ windows at once) and the tile network's sketch features of the whole map. The ed
 Runtime path used fused multiply-add, which this library avoids so every
 platform gets the same map.
 
+### Speed on Windows
+
+The Windows DLL (clang-cl, x64) was about twice as slow as the Linux build:
+it had no AVX2 path and its standard library is slower at some things GCC's
+does quickly. Changes, all with the same maps (same hashes):
+
+- AVX2 variants of the hot network functions, chosen at run time by a CPUID
+  check, with Clang and clang-cl (see "Same map everywhere");
+- the world plan's valley and gorge search runs its candidate sites in
+  parallel on the pool, by row bands with exact per-band sums, and evaluates
+  the sine terms only near the chain (1024x512: 12.6 s GCC / 37 s Clang
+  before, about 0.5 s now);
+- the tile pairs seen in the original maps (`GeneratorData`) live in an
+  open-addressing hash set instead of `std::unordered_map`, whose byte-wise
+  hash in MSVC's library made every lookup slow;
+- the rocks of the finishing step no longer build a one-cell grid and mask
+  per map cell (two heap allocations per cell and round).
+
+1024x512, fast, seed 3, 8 threads, the x64 DLL under 64-bit Wine: before
+395 s, with AVX2 and the world plan 221 s; finishing (objects, rocks) then
+26.5 s -> 1.1 s (Linux GCC 8.4 s -> 1.1 s). The machine was heavily loaded
+by other work during these runs, so only the ratios count. The stages
+`spots: by chunk / alone` (patching and closing gaps), `walls: scraps /
+terraces` and `finish: specks / objects, rocks / ...` show in the timing
+table; no spot of 1024x512 had to run alone.
+
 ### Measuring
 
 With the environment variable `OM_MAPGEN_TIMES=1`, `om_mapgen_generate_learned`

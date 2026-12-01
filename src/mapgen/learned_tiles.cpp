@@ -519,6 +519,8 @@ struct Painter {
                               z.miny - reach >= cy * S - half && z.maxy + reach < (cy + 1) * S + half;
             per[near ? size_t(cy) * cw + cx : per.size() - 1].push_back(static_cast<int>(i));
         }
+        std::optional<timing::Scope> tm;
+        tm.emplace("spots: by chunk");
         for (int phase = 0; phase < 4; ++phase) {
             std::vector<int> todo;
             for (int cy = 0; cy < ch; ++cy)
@@ -533,8 +535,9 @@ struct Painter {
                 for (int i : per[size_t(c)]) run(list[size_t(i)], r, &own);
             });
         }
+        tm.emplace("spots: alone");
         Rng r = stream(seed, key);
-        for (int i : per.back()) run(list[size_t(i)], r, nullptr);
+        for (int i : per.back()) { timing::Scope one("spots: alone, each"); run(list[size_t(i)], r, nullptr); }
     }
 
     /// flicke: repaints unknown tile pairs, spot by spot.
@@ -543,7 +546,9 @@ struct Painter {
             const Mask b = wrong(g);
             if (!b.any()) break;
             const int d = 1 + k / 2;
-            forSpots(spotsOf(b), rng, d + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
+            std::vector<Spot> spots;
+            { timing::Scope tm("spots: find"); spots = spotsOf(b); }
+            forSpots(spots, rng, d + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
                 const int y0 = std::max(z.miny - 8, 0), x0 = std::max(z.minx - 8, 0);
                 const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
                 Rect mr;
@@ -608,7 +613,9 @@ struct Painter {
             if (!b.any()) break;
             check();
             force = 3.0 * double(1 << k);
-            forSpots(spotsOf(b), rng, 2 + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
+            std::vector<Spot> spots;
+            { timing::Scope tm("spots: find"); spots = spotsOf(b); }
+            forSpots(spots, rng, 2 + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
                 Rect mr;
                 const Mask mm = grown(z, 2, mr);
                 const int y0 = std::max(z.miny - 8, 0) / 2 * 2, x0 = std::max(z.minx - 8, 0) / 2 * 2;
@@ -838,6 +845,7 @@ struct Finisher {
     std::vector<uint8_t> wall, transition, object;
     std::vector<int> pure;                       ///< ground of plain tiles, -1 otherwise (rein)
     std::vector<std::vector<int>> fillTiles;     ///< per ground (fuell)
+    std::vector<int> probe, kindOnly;              ///< groundTile's scratch, kept to spare allocations
     bool lavaRock = false;                       ///< keep rock and lava rock apart
     int rockGround = -2;
 
@@ -887,7 +895,7 @@ struct Finisher {
     /// _boden: a fill tile of `ground` that fits, else the first candidate.
     void groundTile(int x, int y, int ground) {
         if (ground < 0 || size_t(ground) >= fillTiles.size() || fillTiles[size_t(ground)].empty()) return;
-        std::vector<int> probe = fillTiles[size_t(ground)];
+        probe.assign(fillTiles[size_t(ground)].begin(), fillTiles[size_t(ground)].end());
         if (lavaRock && ground == rockGround) {   // rock and lava rock do not mix
             int lava = 0, rk = 0;
             for (int yy = std::max(0, y - 2); yy < std::min(c.h, y + 3); ++yy)
@@ -897,9 +905,9 @@ struct Finisher {
                     rk += k == extra::kRock;
                 }
             const int8_t want = lava > rk ? extra::kLava : extra::kRock;
-            std::vector<int> same;
-            for (int t : probe) if (extra::tileKind(t) == want) same.push_back(t);
-            if (!same.empty()) probe = std::move(same);
+            kindOnly.clear();
+            for (int t : probe) if (extra::tileKind(t) == want) kindOnly.push_back(t);
+            if (!kindOnly.empty()) probe.swap(kindOnly);
         }
         shuffle(probe, rng);
         probe.resize(std::min<size_t>(40, probe.size()));
@@ -984,18 +992,32 @@ struct Finisher {
                 for (int x = 0; x < c.w; ++x) border[size_t(labels.at(x, 0))] = border[size_t(labels.at(x, c.h - 1))] = 1;
                 for (int y = 0; y < c.h; ++y) border[size_t(labels.at(0, y))] = border[size_t(labels.at(c.w - 1, y))] = 1;
                 for (int i = 0; i <= n; ++i) if (border[size_t(i)]) size[size_t(i)] += 12;
-                // groups in order of their first cell
-                std::vector<int> order;
-                std::vector<std::vector<int>> cells(size_t(n) + 1);
+                // groups in order of their first cell; their cells in one array
+                // (start[l] .. start[l + 1]), ascending
+                std::vector<int> order, start(size_t(n) + 2, 0), cells;
                 for (size_t i = 0; i < labels.v.size(); ++i) {
                     const int l = labels.v[i];
                     if (l > 0 && size[size_t(l)] < big) {
-                        if (cells[size_t(l)].empty()) order.push_back(l);
-                        cells[size_t(l)].push_back(static_cast<int>(i));
+                        if (!start[size_t(l) + 1]) order.push_back(l);
+                        ++start[size_t(l) + 1];
+                    }
+                }
+                for (int l = 1; l <= n + 1; ++l) start[size_t(l)] += start[size_t(l) - 1];
+                cells.resize(size_t(start[size_t(n) + 1]));
+                {
+                    std::vector<int> at(start.begin(), start.end() - 1);
+                    for (size_t i = 0; i < labels.v.size(); ++i) {
+                        const int l = labels.v[i];
+                        if (l > 0 && size[size_t(l)] < big) cells[size_t(at[size_t(l)]++)] = static_cast<int>(i);
                     }
                 }
                 for (const int l : order) {
-                    const auto& z = cells[size_t(l)];
+                    struct {
+                        const int *b, *e;
+                        const int* begin() const { return b; }
+                        const int* end() const { return e; }
+                        size_t size() const { return size_t(e - b); }
+                    } const z{cells.data() + start[size_t(l)], cells.data() + start[size_t(l) + 1]};
                     bool other = false;
                     for (int p : z) {
                         const int t = c.tiles.v[size_t(p)];
@@ -1046,10 +1068,12 @@ struct Finisher {
         int fails = 0;
         while (!stamps.empty() && tightCells && fails < 60) {
             std::vector<int64_t> s(size_t(w + 1) * (h + 1), 0);
+            Grid<uint8_t> types(w, h);
+            for (size_t i = 0; i < types.v.size(); ++i) types.v[i] = static_cast<uint8_t>(c.cells.v[i] & 31);
+            const Mask free = passableMask(types);
             for (int y = 0; y < h; ++y)
                 for (int x = 0; x < w; ++x) {
-                    Grid<uint8_t> one(1, 1, static_cast<uint8_t>(c.cells.at(x, y) & 31));
-                    s[size_t(y + 1) * (w + 1) + x + 1] = passableMask(one).v[0] + s[size_t(y) * (w + 1) + x + 1] +
+                    s[size_t(y + 1) * (w + 1) + x + 1] = free.at(x, y) + s[size_t(y) * (w + 1) + x + 1] +
                                                          s[size_t(y + 1) * (w + 1) + x] - s[size_t(y) * (w + 1) + x];
                 }
             std::vector<std::pair<int, int>> spots;
@@ -1244,16 +1268,21 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     painter.done = .75;
     const double density = std::clamp(p.mountainDensity, 0.0, 1.0);
     const int rest = p.coherence > 0 ? 24 : 10;
+    std::optional<timing::Scope> part;
+    part.emplace("walls: scraps");
     painter.dropScraps(g, rng, rest);
     // With the large shape the mountain already has terraces; single steps only
     // if it is to become fully tight.
     if (p.coherence <= 0 || density >= .8) {
         Mask mountain(w, h);
         for (size_t i = 0; i < mountain.v.size(); ++i) mountain.v[i] = sk.zones.v[i] == 1;
+        part.emplace("walls: terraces");
         painter.terraces(g, mountain, density, rng);
     }
     painter.done = .88;
+    part.emplace("walls: scraps");
     painter.dropScraps(g, rng, rest);
+    part.reset();
     stage.emplace("paint: patch");
     painter.patch(g, rng, 8);
     stage.emplace("paint: base pattern");
@@ -1273,12 +1302,14 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     const std::vector<om_mapping> table = standardTable(profile);
     std::vector<uint16_t> init(c.tiles.v.begin(), c.tiles.v.end());
     BlendMap bm(profile, w, h, table.data(), static_cast<int>(table.size()), init.data());
+    part.emplace("finish: specks");
     Finisher fin(m, c, bm, rng);
     fin.lavaRock = p.lavaRock > 0;
     fin.rockGround = profile.findGround("roc");
     fin.specks();
     const double goal = p.details * .06;
     const double share = double(fin.objectCount()) / double(w * h);
+    part.emplace("finish: objects, rocks");
     fin.objects(share > 0 ? std::min(1.0, goal / share) : 0.0);
     if (p.learnedRocks) {
         Mask tight(w, h);
@@ -1286,6 +1317,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
         fin.rocks(tight);
     }
     const int more = static_cast<int>(std::nearbyint((goal - double(fin.objectCount()) / double(w * h)) * w * h));
+    part.emplace("finish: details");
     if (more > 0 && goal > share) {
         Field fam(w, h);
         for (size_t i = 0; i < fam.v.size(); ++i) fam.v[i] = static_cast<int16_t>(m.mapGround[size_t(c.tiles.v[i])]);
@@ -1296,7 +1328,9 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
         scatterDetails(c, bm, fam, rng, more, blocked, Sym::None);
     }
     // Volcanoes on their reserved sites, then craters, cracks and debris.
+    part.emplace("finish: volcanoes");
     const std::vector<Point> volcanoes = stampVolcanoes(sk, c, bm, fin);
+    part.emplace("finish: decorate");
     {
         Mask wallNear(w, h);
         for (size_t i = 0; i < wallNear.v.size(); ++i) wallNear.v[i] = fin.wall[size_t(c.tiles.v[i])];
@@ -1310,6 +1344,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
         decorate(c, bm, m, p, blocked, r69);
     }
 
+    part.reset();
     Result r;
     for (const Point& v : volcanoes) {
         std::vector<Point> zone;

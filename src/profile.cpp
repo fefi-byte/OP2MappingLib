@@ -161,18 +161,16 @@ void Profile::parseGenerator(Profile& p, const json::Value& g) {
     stamps("volcanoes", p.generator.volcanoes);
     stamps("decorations", p.generator.decorations);
 
-    auto pairs = [&](const char* key, std::unordered_map<uint64_t, uint8_t>& seen,
-                     std::unordered_map<uint32_t, uint8_t>& known) {
+    auto pairs = [&](const char* key, GeneratorData::KeySet& seen, GeneratorData::KeySet& known) {
         const json::Value* list = g.find(key);
         if (!list) return;
         const json::Array& a = list->array();
         if (a.size() % 2) throw std::runtime_error(std::string("generator \"") + key + "\" must hold pairs");
-        seen.reserve(a.size() / 2);
         for (size_t i = 0; i + 1 < a.size(); i += 2) {
             const uint32_t x = static_cast<uint32_t>(a[i].integer());
             const uint32_t y = static_cast<uint32_t>(a[i + 1].integer());
-            seen[(static_cast<uint64_t>(x) << 32) | y] = 1;
-            known[x] = 1;
+            seen.insert((static_cast<uint64_t>(x) << 32) | y);
+            known.insert(x);
         }
     };
     pairs("right", p.generator.right, p.generator.rightKnown);
@@ -181,11 +179,11 @@ void Profile::parseGenerator(Profile& p, const json::Value& g) {
 
 bool GeneratorData::seen(bool horizontal, uint32_t a, uint32_t b) const {
     const auto& m = horizontal ? right : down;
-    return m.count((static_cast<uint64_t>(a) << 32) | b) != 0;
+    return m.contains((static_cast<uint64_t>(a) << 32) | b);
 }
 
 bool GeneratorData::known(bool horizontal, uint32_t a) const {
-    return (horizontal ? rightKnown : downKnown).count(a) != 0;
+    return (horizontal ? rightKnown : downKnown).contains(a);
 }
 
 // Linear searches: profiles have only a handful of grounds and tilesets.

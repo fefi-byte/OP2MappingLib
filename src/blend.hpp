@@ -10,6 +10,7 @@
 #include "op2maplib/op2maplib.h"
 #include "cliff.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -75,9 +76,44 @@ struct GeneratorData {
     /// any are not checked (Python: nachbarn() returning None).
     bool known(bool horizontal, uint32_t a) const;
 
+    /// A set of 64-bit keys, open addressing: lookups stay fast with every
+    /// standard library (std::unordered_map with MSVC's byte-wise hash made
+    /// the finishing of large maps several times slower under Windows).
+    struct KeySet {
+        std::vector<uint64_t> slots;   ///< key + 1, 0 = empty
+        size_t used = 0;
+        bool empty() const { return used == 0; }
+        size_t size() const { return used; }
+        static uint64_t mix(uint64_t k) {
+            k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+            return k;
+        }
+        void insert(uint64_t key) {
+            if ((used + 1) * 2 > slots.size()) {
+                std::vector<uint64_t> old;
+                old.swap(slots);
+                slots.assign(std::max<size_t>(16, old.size() * 2), 0);
+                used = 0;
+                for (uint64_t v : old) if (v) insert(v - 1);
+            }
+            const size_t mask = slots.size() - 1;
+            for (size_t i = size_t(mix(key)) & mask;; i = (i + 1) & mask) {
+                if (slots[i] == key + 1) return;
+                if (!slots[i]) { slots[i] = key + 1; ++used; return; }
+            }
+        }
+        bool contains(uint64_t key) const {
+            if (!used) return false;
+            const size_t mask = slots.size() - 1;
+            for (size_t i = size_t(mix(key)) & mask;; i = (i + 1) & mask) {
+                if (slots[i] == key + 1) return true;
+                if (!slots[i]) return false;
+            }
+        }
+    };
     // pair key: a << 32 | b; known: a
-    std::unordered_map<uint64_t, uint8_t> right, down;
-    std::unordered_map<uint32_t, uint8_t> rightKnown, downKnown;
+    KeySet right, down;
+    KeySet rightKnown, downKnown;
 };
 
 /// A terrain type such as mud or rock.
