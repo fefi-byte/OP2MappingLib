@@ -184,10 +184,24 @@ Gradient north to south, sand and flat in the north, rugged in the south
 The additions cost no noticeable time: 256x256 with all of them takes about as
 long as without (34 s against 35 s, fast, 8 threads).
 
-Time on one desktop CPU (8 threads): 64x64 about 2 s, 128x128 6
-to 9 s (fast) and 10 s (good), 256x256 about 27 s (fast) and 44 s (good). The editor
-with ONNX Runtime is about 1.5–2x faster: it uses fused multiply-add and wider
-vector units, which this library avoids so every platform gets the same map.
+Time and peak memory on a Ryzen AI Max+ 395 (GCC, Linux, AVX-512 variant;
+fast, seed 3, 8 threads): 128x128 about 5 s (100 MB), 256x256 about 18 s
+(240 MB), 512x512 about 75 s (670 MB), 1024x512 about 180 s (1.1 GB). One
+thread: 128x128 13 s, 256x256 51 s, 512x512 172 s. The most time goes to the
+tile network (filling and patching), the most memory to the first filling,
+which runs the network over the whole map at once. The editor's former ONNX
+Runtime path used fused multiply-add, which this library avoids so every
+platform gets the same map.
+
+### Measuring
+
+With the environment variable `OM_MAPGEN_TIMES=1`, `om_mapgen_generate_learned`
+prints a table to stderr: seconds and calls per stage (sketch, filling,
+patching, closing gaps, walls, finishing) and per network layer, and on Linux
+the peak memory while each stage ran. `tools/bench_learned` (built with the
+tests) times one map through the C API:
+
+    OM_MAPGEN_TIMES=1 build/bin/bench_learned profiles/op2.json 1024 512 1 8
 
 ## Same map everywhere
 
@@ -201,9 +215,13 @@ What keeps it so (`src/mapgen/net.cpp`):
   independent outputs;
 - no fused multiply-add: the build turns floating-point contraction off
   (`-ffp-contract=off`; MSVC does not contract by default);
-- the vector paths (GCC/Clang vector types, with an AVX2 variant chosen at run
-  time on Linux; SSE2 intrinsics for MSVC) do exactly the operations of the
-  scalar code, which is also kept;
+- the vector paths (GCC/Clang vector types, with AVX2 and AVX-512 variants
+  chosen at run time on Linux; SSE2 intrinsics for MSVC) do exactly the
+  operations of the scalar code, which is also kept. Vectors run across
+  pixels or cells, never across the terms of one sum; `OM_NO_AVX512=1` turns
+  the AVX-512 variant off (for comparing);
+- k x k convolutions run as one matrix product over shifted rows of the
+  padded input, with the terms in the same (channel, ky, kx) order;
 - `exp`, `log` and `erf` are computed by the library, not taken from the C
   library (which differ in the last bit between platforms);
 - sums over many values (GroupNorm) use eight fixed lanes, then the lanes in

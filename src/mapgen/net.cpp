@@ -84,7 +84,7 @@ inline void cpuRelax() {
 bool Pool::claim(uint32_t round, int n, int& item) {
     uint64_t t = ticket_.load(std::memory_order_acquire);
     for (;;) {
-        if (uint32_t(t >> 32) != round || int(uint32_t(t)) >= n) return false;
+        if (uint32_t(t >> 32) != round || uint32_t(t) >= uint32_t(n)) return false;
         if (ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
             item = int(uint32_t(t));
             return true;
@@ -130,9 +130,14 @@ void Pool::run(int n, const std::function<void(int)>& f) {
         return;
     }
     // Only this thread starts rounds, and only after the last one has finished.
-    const uint32_t round = uint32_t(ticket_.load() >> 32) + 1;
-    job_.store(&f, std::memory_order_relaxed);
-    n_.store(n, std::memory_order_relaxed);
+    // First close the last round for good (no item left for any n): a worker
+    // still holding its round number may read the new job_ and n_ below, and
+    // must then fail to claim. The release stores make the close visible to
+    // whoever sees the new job_ or n_.
+    const uint32_t last = uint32_t(ticket_.load() >> 32), round = last + 1;
+    ticket_.store(uint64_t(last) << 32 | 0xffffffffu);
+    job_.store(&f, std::memory_order_release);
+    n_.store(n, std::memory_order_release);
     finished_.store(0, std::memory_order_relaxed);
     ticket_.store(uint64_t(round) << 32);   // publishes job_, n_ and the reset count
     if (sleepers_.load() > 0) {
@@ -587,6 +592,7 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
             for (int kx = 0; kx < k; ++kx) rows[(size_t(c) * k + ky) * k + kx] = xp.data() + (size_t(c) * ph + ky) * pw + kx;
     std::vector<float> wide(size_t(cout) * P);
     gemm(cout, cin * k * k, w, packed.data(), b, rows, P, wide.data(), pool);
+    std::vector<float>().swap(xp);
     Act y(cout, H, Wd);
     for (int co = 0; co < cout; ++co)
         for (int yy = 0; yy < H; ++yy)
@@ -738,26 +744,32 @@ void Sep::load(const Weights& wt, const std::string& name, int channels) {
 }
 
 void Sep::operator()(Act& x, Pool& pool) const {
-    Act t(x.c, x.h, x.w);
-    pool.run(x.c, [&](int ch) { std::memcpy(t.ch(ch), x.ch(ch), sizeof(float) * x.plane()); });
-    groupNorm(t, ng, nb, pool);
-    Act d(c, x.h, x.w);
+    // Each intermediate is freed as soon as the next one exists (memory on large maps).
     const int H = x.h, W = x.w;
     const int pw = W + 4, ph = H + 4;
+    Act d(c, H, W);
     {
+        std::vector<float> tp;
+        {
+            Act t(x.c, H, W);
+            pool.run(x.c, [&](int ch) { std::memcpy(t.ch(ch), x.ch(ch), sizeof(float) * x.plane()); });
+            groupNorm(t, ng, nb, pool);
+            tp = padded(t, 2, pool);
+        }
         gen::timing::Scope tm("nn: depthwise 5x5");
-        const std::vector<float> tp = padded(t, 2, pool);
         pool.run(c, [&](int ch) {   // depthwise 5x5, padding 2, terms in (ky, kx) order
             dwChannel(&tp[size_t(ch) * ph * pw], d.ch(ch), aw + size_t(ch) * 25, ab[ch], H, W, pw);
         });
     }
     Act e = b(d, pool);
+    d = Act();
     gelu(e, pool);
     const Act f = cc(e, pool);
+    e = Act();
     pool.run(x.c, [&](int ch) {
-        float* d = x.ch(ch);
-        const float* s = f.ch(ch);
-        for (size_t i = 0; i < x.plane(); ++i) d[i] += s[i];
+        float* dst = x.ch(ch);
+        const float* src = f.ch(ch);
+        for (size_t i = 0; i < x.plane(); ++i) dst[i] += src[i];
     });
 }
 
@@ -830,6 +842,7 @@ void SketchNet::run(int h, int w, const int32_t* wall, const int32_t* ground, co
             d[i] = ((ew[size_t(wall[i]) * width + c] + eb[size_t(ground[i]) * width + c]) + ez[size_t(zone[i]) * width + c]) + d[i];
     });
     Act hh = ein(x, pool);
+    x = Act();
     body(hh, pool);
     wallLogits = ow(hh, pool);
     groundLogits = ob(hh, pool);
@@ -876,6 +889,7 @@ Act TileNet::features(int h, int w, const int32_t* tiles, const Act& posPlanes, 
         for (size_t i = 0; i < P; ++i) d[i] = (emb[size_t(tiles[i]) * width + c] + d[i]) + k[i];
     });
     Act hh = ein(x, pool);
+    x = Act();
     body(hh, pool);
     return hh;
 }
