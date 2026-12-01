@@ -25,14 +25,14 @@ namespace {
 constexpr size_t kBigBytes = size_t(1) << 20;
 
 #if defined(__linux__)
-/// Freed large blocks kept for reuse, by size class, up to a fixed total: a
-/// fresh mapping costs page faults on every use, the C library's heaps would
-/// keep everything. The limit does not depend on the thread count.
-constexpr size_t kKeepBytes = size_t(128) << 20;
+/// Freed large blocks kept for reuse, by size class, up to a total set per
+/// run (bigKeep): a fresh mapping costs page faults on every use, the C
+/// library's heaps would keep everything. The limit does not depend on the
+/// thread count.
 struct Keep {
     std::mutex m;
     std::map<size_t, std::vector<void*>> free;
-    size_t bytes = 0;
+    size_t bytes = 0, limit = size_t(16) << 20;
 };
 Keep& keep() {
     static Keep* k = new Keep;   // never destroyed: blocks may be freed during exit
@@ -79,10 +79,10 @@ void bigFree(void* p, size_t bytes) noexcept {
 #if defined(__linux__)
     if (bytes >= kBigBytes) {
         const size_t cls = sizeClass(bytes);
-        if (cls <= kKeepBytes) {
+        {
             Keep& k = keep();
             std::lock_guard<std::mutex> lock(k.m);
-            if (k.bytes + cls <= kKeepBytes) {
+            if (k.bytes + cls <= k.limit) {
                 try {
                     k.free[cls].push_back(p);
                     k.bytes += cls;
@@ -100,6 +100,16 @@ void bigFree(void* p, size_t bytes) noexcept {
     std::free(p);
 }
 
+void bigKeep(size_t bytes) noexcept {
+#if defined(__linux__)
+    Keep& k = keep();
+    std::lock_guard<std::mutex> lock(k.m);
+    k.limit = std::max(k.limit, bytes);
+#else
+    (void)bytes;
+#endif
+}
+
 void bigRelease() noexcept {
 #if defined(__linux__)
     Keep& k = keep();
@@ -108,6 +118,7 @@ void bigRelease() noexcept {
         for (void* p : list) munmap(p, cls);
     k.free.clear();
     k.bytes = 0;
+    k.limit = size_t(16) << 20;
 #endif
 }
 

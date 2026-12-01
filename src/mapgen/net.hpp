@@ -94,7 +94,10 @@ private:
 /// tensor size it ever had. Values are not affected.
 void* bigAlloc(size_t bytes);
 void bigFree(void* p, size_t bytes) noexcept;
-/// Returns the freed blocks kept for reuse (at most 128 MiB) to the system.
+/// Keep up to `bytes` of freed large blocks for reuse (at least 16 MiB);
+/// the highest wish holds until bigRelease.
+void bigKeep(size_t bytes) noexcept;
+/// Returns the freed blocks kept for reuse to the system.
 void bigRelease() noexcept;
 
 template <class T>

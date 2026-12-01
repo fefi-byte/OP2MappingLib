@@ -59,6 +59,8 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
         struct Release {   // the network's kept buffers go back to the system after the run
             ~Release() { om::nn::bigRelease(); }
         } release;
+        // Freed network buffers kept for reuse: 256 bytes per map cell, at most 128 MiB.
+        om::nn::bigKeep(std::min(size_t(128) << 20, size_t(p.width) * size_t(p.height) * 256));
         om::nn::Pool pool(threads);
         om::gen::ProgressFn fn;
         if (progress) fn = [&](double f) { return progress(f, user) == 0; };
