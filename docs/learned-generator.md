@@ -125,8 +125,50 @@ independent work and the network never runs over the whole map at once
   128-cell chunks would run one chunk per phase, with a fifth more network
   work for the rims and no parallelism to win it back.
 
+- At most 4 fill chunks are painted at the same time (`fillLive`); each
+  gets a quarter of the threads. Every chunk holds a network window of its
+  own (about 80 MB at 128 cells plus rims), so the peak memory no longer
+  grows with the thread count. Which chunks run together does not change
+  the map.
+
 `OM_MAPGEN_CHUNKS=spot,fill[,overlap]` (cell sizes, `0,0` = no chunks)
-overrides the sizes for measuring.
+overrides the sizes for measuring, `OM_MAPGEN_LIVE=n` the number of fill
+chunks at the same time.
+
+### Memory and the sketch
+
+- Large network buffers (1 MiB and more) come straight from the system and
+  go back to it (Linux: `mmap`, `src/mapgen/net.cpp`, `bigAlloc`). The C
+  library would keep freed blocks in one heap per thread, so with 29 threads
+  the process held on to far more than it used. Freed blocks are kept for
+  reuse (fresh mappings cost page faults, about a fifth more time), up to
+  256 bytes per map cell (16 to 128 MiB); they are returned at the end of
+  each generator run.
+- Network outputs that are written in full are not zeroed first.
+- The tile network's sketch features (first computed for the whole map,
+  then again where wall scraps are dropped or terraces drawn) are computed
+  in 128-cell tiles, and after a change only in the 64-cell blocks near the
+  changed cells. Each feature depends on the sketch within 2 cells only, so
+  the values are the same as over the whole map.
+- The sketch itself is not cut into chunks: its network normalises over the
+  whole map (group norm), so chunks would change the large-scale shape of
+  mountains and valleys. Its network instead runs faster (no zeroing, the
+  per-cell softmax and the stride convolutions' rearranging in parallel);
+  the maps stay the same.
+
+All of this leaves every map as it was (same hashes). 1024x512, fast, seed 3:
+
+| | 8 threads | 16 threads | 29 threads |
+|---|---|---|---|
+| time before | 95.6 s | 83.6 s | 81.7 s |
+| time after | 88.5 s | 77.7 s | 75.2 s |
+| peak memory before | 1133 MB | 1354 MB | 1614 MB |
+| peak memory after | 767 MB | 760 MB | 769 MB |
+
+512x512: 43.8 / 37.8 / 36.5 s, 529 / 547 / 548 MB (before 709 / 772 /
+756 MB); 256x256: 15.4 / 15.3 / 16.1 s, 215 / 232 / 267 MB (as before).
+Of the sketch of 1024x512 (about 20 s at 29 threads, before 30 s), the
+network rounds take 12 s and the world plan (`planWorld`) 5 s.
 
 Quality with and without chunks (`tools/quality_learned`, fast, 4 spawns,
 8 threads; seeds 1-9 at 512x512, 1-12 at 256x256; figures per map):
@@ -246,11 +288,11 @@ The additions cost no noticeable time: 256x256 with all of them takes about as
 long as without (34 s against 35 s, fast, 8 threads).
 
 Time and peak memory on a Ryzen AI Max+ 395 (GCC, Linux, AVX-512 variant;
-fast, seed 3, 8 threads): 128x128 about 5 s (100 MB), 256x256 about 18 s
-(240 MB), 512x512 about 75 s (670 MB), 1024x512 about 180 s (1.1 GB). One
-thread: 128x128 13 s, 256x256 51 s, 512x512 172 s. The most time goes to the
-tile network (filling and patching), the most memory to the first filling,
-which runs the network over the whole map at once. The editor's former ONNX
+fast, seed 3, 8 threads): 128x128 about 7 s (100 MB), 256x256 about 15 s
+(215 MB), 512x512 about 44 s (530 MB), 1024x512 about 89 s (770 MB). One
+thread: 256x256 43 s. The most time goes to the tile network (filling and
+patching) and to the sketch; the most memory to the filling (four chunk
+windows at once) and the tile network's sketch features of the whole map. The editor's former ONNX
 Runtime path used fused multiply-add, which this library avoids so every
 platform gets the same map.
 
