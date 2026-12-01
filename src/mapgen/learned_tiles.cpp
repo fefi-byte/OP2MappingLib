@@ -49,6 +49,11 @@ void shuffle(std::vector<T>& v, Rng& rng) {
     for (size_t i = v.size(); i > 1; --i) std::swap(v[i - 1], v[size_t(rng.integers(0, int64_t(i)))]);
 }
 
+/// A rectangle [x0, x1) x [y0, y1) of the map; x1 < 0 means the whole map.
+struct Rect {
+    int x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+};
+
 /// Gumbel(0, 1) draw.
 double gumbel(Rng& rng) {
     double u = rng.uniform();
@@ -69,6 +74,12 @@ struct Painter {
     Mask nah, nord, must;
     double northBoost = kNorthBoost;
     double force = 1.0;       ///< kraft: extra pull towards wall tiles while closing gaps
+    uint64_t seed;
+    // Map chunks (sizes from the map size only; 0 = the whole map at once):
+    // spots are repaired and open areas filled chunk by chunk, non-neighbouring
+    // chunks in parallel, each with its own random stream.
+    int spotChunk = 0, fillChunk = 0;
+    uint64_t pieceKey = 0;    ///< counts the chunked calls, for their random streams
     // Lava rock (mapgen_netz_fels.Felsmaler): the plan per tile, the vocabulary's
     // rock/lava/seam tiles, the base patterns, and pair tables without a direct
     // rock|lava change.
@@ -85,7 +96,7 @@ struct Painter {
 
     Painter(const LearnedModel& model, const Sketch& sk, const Params& p, nn::Pool& pl, const ProgressFn& pr)
         : m(model), pool(pl), progress(pr), h(sk.wall.h * 2), w(sk.wall.w * 2), V(model.vocab), open(model.vocab + 1),
-          tRight(&model.right), tLeft(&model.left), tDown(&model.down), tUp(&model.up) {
+          seed(p.seed), tRight(&model.right), tLeft(&model.left), tDown(&model.down), tUp(&model.up) {
         sw = Grid<int32_t>(w, h);
         sb = Grid<int32_t>(w, h);
         for (int y = 0; y < h; ++y)
@@ -168,7 +179,7 @@ struct Painter {
         int x0, y0, ww, wh;
         nn::Act feat;
     };
-    Window window(const Grid<int32_t>& g, const std::vector<int>& cells, int rim) const {
+    Window window(const Grid<int32_t>& g, const std::vector<int>& cells, int rim, nn::Pool& pl) const {
         int miny = h, minx = w, maxy = -1, maxx = -1;
         for (int c : cells) {
             miny = std::min(miny, c / w);
@@ -192,23 +203,24 @@ struct Painter {
                 for (int c = 0; c < s.c; ++c) s.ch(c)[dst] = sketchFeat.ch(c)[src];
             }
         timing::Scope tm("net: tile network");
-        win.feat = m.tiles.features(win.wh, win.ww, t.data(), p, s, pool);
+        win.feat = m.tiles.features(win.wh, win.ww, t.data(), p, s, pl);
         return win;
     }
 
     /// Probabilities of the cells (rows of V), the wall tiles weighted by the sketch.
-    void probabilities(const Window& win, const std::vector<int>& cells, double temperature, std::vector<double>& out) {
+    void probabilities(const Window& win, const std::vector<int>& cells, double temperature, std::vector<double>& out,
+                       nn::Pool& pl) const {
         std::vector<int> idx(cells.size());
         for (size_t i = 0; i < cells.size(); ++i)
             idx[i] = (cells[i] / w - win.y0) * win.ww + (cells[i] % w - win.x0);
         std::vector<float> logits;
         {
             timing::Scope tm("net: project");
-            m.tiles.project(win.feat, idx, logits, pool);
+            m.tiles.project(win.feat, idx, logits, pl);
         }
         timing::Scope tm("net: softmax + weights");
         out.resize(cells.size() * size_t(V));
-        pool.run(static_cast<int>(cells.size()), [&](int i) {
+        pl.run(static_cast<int>(cells.size()), [&](int i) {
             double* p = &out[size_t(i) * V];
             softmax(&logits[size_t(i) * V], V, temperature, p);
             const int c = cells[size_t(i)];
@@ -248,30 +260,39 @@ struct Painter {
     }
 
     /// fuelle: fills the open cells, certain ones first; reopens dead ends.
-    /// `fixed(c)`: cell c must not be reopened.
+    /// `fixed(c)`: cell c must not be reopened. Only the open cells inside `r`
+    /// are filled (callers keep every open cell there; dead ends are only
+    /// reopened where not fixed). With a pool of its own (`pl`) it runs as a
+    /// piece of a parallel stage: no progress, no cancelling.
     template <class Fixed>
     void fill(Grid<int32_t>& g, Rng& rng, int rounds, double temperature, Fixed fixed, int rim = 20,
-              double from = -1, double to = -1) {
-        int n0 = 0;
-        for (int32_t v : g.v) n0 += v == open;
+              double from = -1, double to = -1, Rect r = {}, nn::Pool* own = nullptr) {
+        if (r.x1 < 0) r = Rect{0, 0, w, h};
+        nn::Pool& pl = own ? *own : pool;
+        auto collect = [&](std::vector<int>& cs) {
+            cs.clear();
+            for (int y = r.y0; y < r.y1; ++y)
+                for (int x = r.x0; x < r.x1; ++x)
+                    if (g.v[size_t(y) * w + x] == open) cs.push_back(y * w + x);
+        };
         std::vector<int> cells;
+        collect(cells);
+        const int n0 = static_cast<int>(cells.size());
         std::vector<double> pmax, rows;
         std::vector<uint64_t> e;
-        for (int r = 1; r <= rounds * 2; ++r) {
-            cells.clear();
-            for (int i = 0; i < static_cast<int>(g.v.size()); ++i)
-                if (g.v[size_t(i)] == open) cells.push_back(i);
+        for (int round = 1; round <= rounds * 2; ++round) {
+            collect(cells);
             if (cells.empty()) return;
-            check();
-            const double t = std::min(1.0, double(r) / rounds);
+            if (!own) check();
+            const double t = std::min(1.0, double(round) / rounds);
             const int n = static_cast<int>(cells.size());
             const int count = t >= 1 ? n : std::max(1, n - static_cast<int>(n0 * std::cos(kPi / 2 * t)));
-            const Window win = window(g, cells, rim);
+            const Window win = window(g, cells, rim, pl);
             // Certainty of every open cell; only the chosen ones need their full row.
             pmax.assign(size_t(n), 0);
             for (int s = 0; s < n; s += 2048) {
                 const std::vector<int> part(cells.begin() + s, cells.begin() + std::min(n, s + 2048));
-                probabilities(win, part, temperature, rows);
+                probabilities(win, part, temperature, rows, pl);
                 for (size_t i = 0; i < part.size(); ++i)
                     pmax[size_t(s) + i] = *std::max_element(rows.begin() + long(i) * V, rows.begin() + long(i + 1) * V);
             }
@@ -285,7 +306,7 @@ struct Painter {
             for (size_t i = 0; i < order.size(); ++i) chosen[i] = cells[size_t(order[i])];
             for (size_t s = 0; s < chosen.size(); s += 2048) {
                 const std::vector<int> part(chosen.begin() + long(s), chosen.begin() + long(std::min(chosen.size(), s + 2048)));
-                probabilities(win, part, temperature, rows);
+                probabilities(win, part, temperature, rows, pl);
                 for (size_t i = 0; i < part.size(); ++i) {
                     const int c = part[i], y = c / w, x = c % w;
                     allowed(g, x, y, e);
@@ -309,14 +330,12 @@ struct Painter {
                     g.at(x, y) = std::min(pick, V - 1);
                 }
             }
-            if (from >= 0) done = from + (to - from) * t;
+            if (from >= 0 && !own) done = from + (to - from) * t;
         }
-        cells.clear();
-        for (int i = 0; i < static_cast<int>(g.v.size()); ++i)
-            if (g.v[size_t(i)] == open) cells.push_back(i);
+        collect(cells);
         if (cells.empty()) return;
-        const Window win = window(g, cells, rim);
-        probabilities(win, cells, temperature, rows);
+        const Window win = window(g, cells, rim, pl);
+        probabilities(win, cells, temperature, rows, pl);
         for (size_t i = 0; i < cells.size(); ++i) {
             const int c = cells[i], y = c / w, x = c % w;
             allowed(g, x, y, e);
@@ -342,46 +361,123 @@ struct Painter {
         return b;
     }
 
+    /// wrong(g, x0, y0, x1, y1).count(), looking at the rectangle only.
+    size_t wrongCount(const Grid<int32_t>& g, int x0, int y0, int x1, int y1) const {
+        const int rw = x1 - x0;
+        std::vector<uint8_t> b(size_t(std::max(0, rw)) * size_t(std::max(0, y1 - y0)), 0);
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const size_t i = size_t(y - y0) * rw + (x - x0);
+                if (x + 1 < x1 && !seenRight(g.at(x, y), g.at(x + 1, y))) b[i] = b[i + 1] = 1;
+                if (y + 1 < y1 && !seenDown(g.at(x, y), g.at(x, y + 1))) b[i] = b[i + size_t(rw)] = 1;
+            }
+        size_t n = 0;
+        for (uint8_t v : b) n += v;
+        return n;
+    }
+
+    /// A spot: its cells (row-major, ascending) and their bounding box (inclusive).
+    struct Spot {
+        std::vector<int> cells;
+        int minx, miny, maxx, maxy;
+    };
+    /// The labelled spots of mask `b` grown by 2 (label8 order).
+    std::vector<Spot> spotsOf(const Mask& b) const {
+        Grid<int32_t> labels;
+        const int n = label8(dilate4(b, 2), labels);
+        std::vector<Spot> out(static_cast<size_t>(n));
+        for (auto& s : out) { s.minx = w; s.miny = h; s.maxx = 0; s.maxy = 0; }
+        for (size_t i = 0; i < b.v.size(); ++i)
+            if (b.v[i]) {
+                Spot& s = out[size_t(labels.v[i]) - 1];
+                const int c = static_cast<int>(i), x = c % w, y = c / w;
+                s.cells.push_back(c);
+                s.minx = std::min(s.minx, x); s.maxx = std::max(s.maxx, x);
+                s.miny = std::min(s.miny, y); s.maxy = std::max(s.maxy, y);
+            }
+        return out;
+    }
+
+    /// The spot's cells grown by `d` (dilate4), as a mask over the rectangle `r` it returns.
+    Mask grown(const Spot& z, int d, Rect& r) const {
+        r = Rect{std::max(0, z.minx - d), std::max(0, z.miny - d), std::min(w, z.maxx + 1 + d), std::min(h, z.maxy + 1 + d)};
+        Mask mm(r.x1 - r.x0, r.y1 - r.y0, 0);
+        for (int c : z.cells) mm.at(c % w - r.x0, c / w - r.y0) = 1;
+        return dilate4(mm, d);
+    }
+
+    /// Runs `run(spot, rng, pool)` for every non-empty spot in order. With map
+    /// chunks the spots go by chunk (the one holding the box's centre): four
+    /// phases of chunks that do not touch, each phase's chunks in parallel,
+    /// each chunk's spots in order with the chunk's own random stream (seed,
+    /// call, chunk) and a serial pool. A spot reaches at most `reach` cells
+    /// beyond its box (reading and writing); one that would come too close to
+    /// a chunk of the same phase runs last, alone. So the result depends
+    /// neither on the thread count nor on timing.
+    template <class Run>
+    void forSpots(const std::vector<Spot>& list, Rng& rng, int reach, Run run) {
+        if (spotChunk <= 0) {
+            for (const Spot& z : list)
+                if (!z.cells.empty()) run(z, rng, nullptr);
+            return;
+        }
+        const uint64_t key = (++pieceKey) << 20;
+        const int S = spotChunk, cw = (w + S - 1) / S, ch = (h + S - 1) / S, half = S / 2;
+        std::vector<std::vector<int>> per(size_t(cw) * ch + 1);
+        for (size_t i = 0; i < list.size(); ++i) {
+            const Spot& z = list[i];
+            if (z.cells.empty()) continue;
+            const int cx = (z.minx + z.maxx) / 2 / S, cy = (z.miny + z.maxy) / 2 / S;
+            const bool near = z.minx - reach >= cx * S - half && z.maxx + reach < (cx + 1) * S + half &&
+                              z.miny - reach >= cy * S - half && z.maxy + reach < (cy + 1) * S + half;
+            per[near ? size_t(cy) * cw + cx : per.size() - 1].push_back(static_cast<int>(i));
+        }
+        for (int phase = 0; phase < 4; ++phase) {
+            std::vector<int> todo;
+            for (int cy = 0; cy < ch; ++cy)
+                for (int cx = 0; cx < cw; ++cx)
+                    if ((cy % 2) * 2 + cx % 2 == phase && !per[size_t(cy) * cw + cx].empty()) todo.push_back(cy * cw + cx);
+            check();
+            pool.run(static_cast<int>(todo.size()), [&](int j) {
+                timing::Mute mute;
+                nn::Pool own(1);
+                const int c = todo[size_t(j)];
+                Rng r = stream(seed, key + 1 + uint64_t(c));
+                for (int i : per[size_t(c)]) run(list[size_t(i)], r, &own);
+            });
+        }
+        Rng r = stream(seed, key);
+        for (int i : per.back()) run(list[size_t(i)], r, nullptr);
+    }
+
     /// flicke: repaints unknown tile pairs, spot by spot.
     void patch(Grid<int32_t>& g, Rng& rng, int times = 6) {
         for (int k = 0; k < times; ++k) {
             const Mask b = wrong(g);
             if (!b.any()) break;
-            Grid<int32_t> labels;
-            const int n = label8(dilate4(b, 2), labels);
-            std::vector<std::vector<int>> spots(size_t(n) + 1);
-            for (size_t i = 0; i < b.v.size(); ++i)
-                if (b.v[i]) spots[size_t(labels.v[i])].push_back(static_cast<int>(i));
-            for (int i = 1; i <= n; ++i) {
-                const auto& z = spots[size_t(i)];
-                if (z.empty()) continue;
-                int miny = h, minx = w, maxy = 0, maxx = 0;
-                for (int c : z) {
-                    miny = std::min(miny, c / w);
-                    maxy = std::max(maxy, c / w);
-                    minx = std::min(minx, c % w);
-                    maxx = std::max(maxx, c % w);
-                }
-                const int y0 = std::max(miny - 8, 0), x0 = std::max(minx - 8, 0);
-                const int y1 = std::min(h, maxy + 9), x1 = std::min(w, maxx + 9);
-                Mask mm(w, h, 0);
-                for (int c : z) mm.v[size_t(c)] = 1;
-                mm = dilate4(mm, 1 + k / 2);
+            const int d = 1 + k / 2;
+            forSpots(spotsOf(b), rng, d + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
+                const int y0 = std::max(z.miny - 8, 0), x0 = std::max(z.minx - 8, 0);
+                const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
+                Rect mr;
+                const Mask mm = grown(z, d, mr);
+                const size_t before = wrongCount(g, x0, y0, x1, y1);
                 std::vector<std::pair<int, int32_t>> saved;
-                for (size_t c = 0; c < mm.v.size(); ++c)
-                    if (mm.v[c]) {
-                        saved.emplace_back(static_cast<int>(c), g.v[c]);
-                        g.v[c] = open;
-                    }
-                const size_t before = [&] {
-                    Grid<int32_t> old = g;
-                    for (const auto& [c, v] : saved) old.v[size_t(c)] = v;
-                    return wrong(old, x0, y0, x1, y1).count();
-                }();
-                fill(g, rng, 4, 1.0, [&](int c) { return !mm.v[size_t(c)]; }, 10);
-                if (wrong(g, x0, y0, x1, y1).count() > before)
+                for (int y = mr.y0; y < mr.y1; ++y)
+                    for (int x = mr.x0; x < mr.x1; ++x)
+                        if (mm.at(x - mr.x0, y - mr.y0)) {
+                            const int c = y * w + x;
+                            saved.emplace_back(c, g.v[size_t(c)]);
+                            g.v[size_t(c)] = open;
+                        }
+                auto inside = [&](int c) {
+                    const int x = c % w - mr.x0, y = c / w - mr.y0;
+                    return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
+                };
+                fill(g, r, 4, 1.0, [&](int c) { return !inside(c); }, 10, -1, -1, mr, own);
+                if (wrongCount(g, x0, y0, x1, y1) > before)
                     for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
-            }
+            });
         }
     }
 
@@ -401,46 +497,52 @@ struct Painter {
         return b;
     }
 
+    /// holes(g) cells inside [x0, x1) x [y0, y1), looking at the rectangle only.
+    size_t holesCount(const Grid<int32_t>& g, int x0, int y0, int x1, int y1) const {
+        size_t n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const int bx = x & ~1, by = y & ~1;
+                if (by + 1 >= h || bx + 1 >= w || sw.at(bx, by) <= 0) continue;
+                bool any = false;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) any = any || m.vocabWall[size_t(g.at(bx + dx, by + dy))];
+                n += !any;
+            }
+        return n;
+    }
+
     /// luecken_zu: repaints holes in the sketched walls spot by spot; the
     /// network tends to skip thin north edges, and a long cliff falls apart.
+    /// A repainted spot is kept if it has fewer holes and no more unknown pairs.
     void closeGaps(Grid<int32_t>& g, Rng& rng, int times = 4) {
         for (int k = 0; k < times; ++k) {
-            Mask b = holes(g);
+            const Mask b = holes(g);
             if (!b.any()) break;
             check();
-            Grid<int32_t> labels;
-            const int n = label8(dilate4(b, 2), labels);
-            std::vector<std::vector<int>> spots(size_t(n) + 1);
-            for (size_t i = 0; i < b.v.size(); ++i)
-                if (b.v[i]) spots[size_t(labels.v[i])].push_back(static_cast<int>(i));
             force = 3.0 * double(1 << k);
-            for (int i = 1; i <= n; ++i) {
-                const auto& z = spots[size_t(i)];
-                if (z.empty()) continue;
-                Mask mm(w, h, 0);
-                int miny = h, minx = w, maxy = 0, maxx = 0;
-                for (int c : z) {
-                    mm.v[size_t(c)] = 1;
-                    miny = std::min(miny, c / w); maxy = std::max(maxy, c / w);
-                    minx = std::min(minx, c % w); maxx = std::max(maxx, c % w);
-                }
-                mm = dilate4(mm, 2);
-                Grid<int32_t> neu = g;
-                for (size_t c = 0; c < mm.v.size(); ++c) if (mm.v[c]) neu.v[c] = open;
-                fill(neu, rng, 4, .9, [&](int c) { return !mm.v[size_t(c)]; }, 10);
-                const int y0 = std::max(miny - 8, 0) / 2 * 2, x0 = std::max(minx - 8, 0) / 2 * 2;
-                const int y1 = std::min(h, maxy + 9), x1 = std::min(w, maxx + 9);
-                auto inside = [&](const Mask& q) {
-                    size_t s = 0;
-                    for (int y = y0; y < y1; ++y)
-                        for (int x = x0; x < x1; ++x) s += q.at(x, y);
-                    return s;
+            forSpots(spotsOf(b), rng, 2 + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
+                Rect mr;
+                const Mask mm = grown(z, 2, mr);
+                const int y0 = std::max(z.miny - 8, 0) / 2 * 2, x0 = std::max(z.minx - 8, 0) / 2 * 2;
+                const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
+                const size_t holesBefore = holesCount(g, x0, y0, x1, y1), wrongBefore = wrongCount(g, x0, y0, x1, y1);
+                std::vector<std::pair<int, int32_t>> saved;
+                for (int y = mr.y0; y < mr.y1; ++y)
+                    for (int x = mr.x0; x < mr.x1; ++x)
+                        if (mm.at(x - mr.x0, y - mr.y0)) {
+                            const int c = y * w + x;
+                            saved.emplace_back(c, g.v[size_t(c)]);
+                            g.v[size_t(c)] = open;
+                        }
+                auto inside = [&](int c) {
+                    const int x = c % w - mr.x0, y = c / w - mr.y0;
+                    return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
                 };
-                if (inside(holes(neu)) < inside(b) && wrong(neu, x0, y0, x1, y1).count() <= wrong(g, x0, y0, x1, y1).count()) {
-                    g = std::move(neu);
-                    b = holes(g);
-                }
-            }
+                fill(g, r, 4, .9, [&](int c) { return !inside(c); }, 10, -1, -1, mr, own);
+                if (!(holesCount(g, x0, y0, x1, y1) < holesBefore && wrongCount(g, x0, y0, x1, y1) <= wrongBefore))
+                    for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
+            });
             force = 1.0;
         }
     }

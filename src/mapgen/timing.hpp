@@ -75,12 +75,24 @@ inline double& runPeak() {
     return p;
 }
 
+/// True while a thread runs a piece of a parallel stage (map chunks): its
+/// scopes are not counted (the stage itself is timed on the generating thread).
+inline bool& muted() {
+    thread_local bool m = false;
+    return m;
+}
+struct Mute {
+    bool before = muted();
+    Mute() { muted() = true; }
+    ~Mute() { muted() = before; }
+};
+
 /// Times its lifetime under `name`; the outermost scope and the stages directly
 /// in it also measure peak memory.
-/// Only from the generating thread.
+/// Only from the generating thread (or muted).
 class Scope {
 public:
-    explicit Scope(const char* name) : name_(on() ? name : nullptr) {
+    explicit Scope(const char* name) : name_(on() && !muted() ? name : nullptr) {
         if (!name_) return;
         const int d = depth()++;
         top_ = d <= 1;
