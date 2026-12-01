@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <tuple>
@@ -312,17 +313,20 @@ std::pair<Grid<int32_t>, Grid<int32_t>> drawFromNet(const LearnedModel& m, const
         }
         double bias[5];
         mixBias(bias);
-        float a[9], b[5];
-        for (size_t i = 0; i < P; ++i) {
-            for (int k = 0; k < 9; ++k) {
-                const float v = lw.ch(k)[i];
-                a[k] = static_cast<float>(v + zoneForce * (double(v) - double(lw0.ch(k)[i])));
+        constexpr size_t kPart = 4096;   // cells are independent: parts in parallel
+        pool.run(static_cast<int>((P + kPart - 1) / kPart), [&](int part) {
+            float a[9], b[5];
+            for (size_t i = size_t(part) * kPart; i < std::min(P, size_t(part + 1) * kPart); ++i) {
+                for (int k = 0; k < 9; ++k) {
+                    const float v = lw.ch(k)[i];
+                    a[k] = static_cast<float>(v + zoneForce * (double(v) - double(lw0.ch(k)[i])));
+                }
+                for (int k = 0; k < 5; ++k)
+                    b[k] = static_cast<float>(double(lb.ch(k)[i]) + bias[k] + (bias0 ? (*bias0)[size_t(k)].v[i] : 0.0));
+                softmax(a, 9, temperature, &pw[i * 9]);
+                softmax(b, 5, 1.0, &pb[i * 5]);
             }
-            for (int k = 0; k < 5; ++k)
-                b[k] = static_cast<float>(double(lb.ch(k)[i]) + bias[k] + (bias0 ? (*bias0)[size_t(k)].v[i] : 0.0));
-            softmax(a, 9, temperature, &pw[i * 9]);
-            softmax(b, 5, 1.0, &pb[i * 5]);
-        }
+        });
     };
     auto pick = [&](const double* p, int n, double u) {
         double c = 0;
@@ -691,6 +695,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     Params p = p0;
     if (p.coherence > 0) p.mountainSpread = true;
     Rng rng = stream(p.seed, 60);
+    std::optional<timing::Scope> part(std::in_place, "sketch: world plan, zones");
     const MountainPlan world = planWorld(p, Mask());
     const Grid<int8_t> z = worldZones(p, world);
     Grid<int32_t> raster = zoneRaster(z, p, rng);
@@ -753,6 +758,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     }
 
     // Large shape: its contours go into the network as fixed walls.
+    part.emplace("sketch: large shape");
     Rng shapeRng = stream(p.seed, 66);
     Grid<int32_t> lines = extra::largeShape(raster, std::clamp(p.coherence, 0.0, 1.0), shapeRng,
                                             std::clamp(p.mountainDensity, 0.0, 1.0), calmT, gradient ? &rough : nullptr);
@@ -807,6 +813,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     const double calmB = std::clamp(p.biomeCalm, 0.0, 1.0);
     if (calmB > 0) {
         // Coarse to fine: a draft, the calm areas from it, then walls drawn to match.
+        part.emplace("sketch: calm biomes");
         auto [dw, dg] = drawFromNet(m, raster, ground0, want, rng, 10, pool, progress, fixedWalls, gBias);
         dw = tidyWalls(dw, raster, rng);
         Rng r63 = stream(p.seed, 63);
@@ -823,7 +830,9 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     double best = 0;
     Grid<int32_t> wall, ground;
     for (int c = 0; c < (small ? 2 : 1); ++c) {
+        part.emplace("sketch: network rounds");
         auto [wv, gv] = drawFromNet(m, raster, ground0, want, rng, 16, pool, progress, fixedWalls, gBias);
+        part.emplace("sketch: tidy walls");
         wv = thinNorthEdges(tidyWalls(wv, raster, rng));
         if (p.coherence > 0) wv = extra::dropShortWalls(wv, static_cast<int>(12 + 16 * calmT), 0);
         int walls = 0;
@@ -837,6 +846,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
             ground = std::move(gv);
         }
     }
+    part.emplace("sketch: grounds, volcanoes, lava");
     for (int32_t& g : ground.v) if (g > 4) g = 0;
     if (p.symmetry != Sym::None) {
         mirrorSketch(wall, p.symmetry, true);

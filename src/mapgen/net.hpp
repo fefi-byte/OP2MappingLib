@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace om::nn {
@@ -87,12 +88,48 @@ private:
 // ---------------------------------------------------------------------------
 // Tensors
 
+/// Memory of large buffers (1 MiB and more) straight from the system and back
+/// to it when freed (Linux: mmap). The C library would keep freed blocks in
+/// one heap per thread, so with many threads the process held on to every
+/// tensor size it ever had. Values are not affected.
+void* bigAlloc(size_t bytes);
+void bigFree(void* p, size_t bytes) noexcept;
+/// Returns the freed blocks kept for reuse (at most 128 MiB) to the system.
+void bigRelease() noexcept;
+
+template <class T>
+struct BigAllocator {
+    using value_type = T;
+    BigAllocator() = default;
+    template <class U>
+    BigAllocator(const BigAllocator<U>&) noexcept {}
+    T* allocate(size_t n) { return static_cast<T*>(bigAlloc(n * sizeof(T))); }
+    /// Without a value the elements stay uninitialised (Act(..., Uninit)).
+    template <class U, class... A>
+    void construct(U* p, A&&... a) {
+        if constexpr (sizeof...(A) == 0)
+            ::new (static_cast<void*>(p)) U;
+        else
+            ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+    }
+    void deallocate(T* p, size_t n) noexcept { bigFree(p, n * sizeof(T)); }
+    template <class U>
+    bool operator==(const BigAllocator<U>&) const noexcept { return true; }
+    template <class U>
+    bool operator!=(const BigAllocator<U>&) const noexcept { return false; }
+};
+using Floats = std::vector<float, BigAllocator<float>>;
+
 /// Activations: C x H x W floats, row-major per channel.
 struct Act {
     int c = 0, h = 0, w = 0;
-    std::vector<float> v;
+    Floats v;
     Act() = default;
     Act(int channels, int height, int width) : c(channels), h(height), w(width), v(size_t(channels) * height * width, 0.f) {}
+    /// For outputs the caller writes in full: no zeroing first (a serial pass
+    /// over the whole tensor, a good part of the network time on large maps).
+    struct Uninit {};
+    Act(int channels, int height, int width, Uninit) : c(channels), h(height), w(width), v(size_t(channels) * height * width) {}
     float* ch(int i) { return v.data() + size_t(i) * h * w; }
     const float* ch(int i) const { return v.data() + size_t(i) * h * w; }
     size_t plane() const { return size_t(h) * w; }

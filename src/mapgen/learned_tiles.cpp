@@ -7,6 +7,7 @@
 #include "canvas.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -82,6 +83,7 @@ struct Painter {
     // chunks in parallel, each with its own random stream.
     int spotChunk = 0, fillChunk = 0;
     int fillOverlap = 24;     ///< cells a fill chunk reaches into its neighbours
+    int fillLive = 4;         ///< fill chunks painted at the same time, at most (memory)
     uint64_t pieceKey = 0;    ///< counts the chunked calls, for their random streams
     // Lava rock (mapgen_netz_fels.Felsmaler): the plan per tile, the vocabulary's
     // rock/lava/seam tiles, the base patterns, and pair tables without a direct
@@ -108,7 +110,8 @@ struct Painter {
                 sb.at(x, y) = sk.ground.at(x / 2, y / 2);
             }
         pos = nn::borderPlanes(h, w, 12.f);
-        sketchFeat = m.tiles.sketchFeatures(h, w, sw.v.data(), sb.v.data(), pool);
+        sketchFeat = nn::Act(m.tiles.width, h, w);
+        sketchFeaturesInto(0, 0, w, h);
         if (p.coherence > 0) northBoost = kNorthBoostShape;
         if (p.lavaRock > 0) setupRock(sk, stream(p.seed, 65));
         masks();
@@ -158,23 +161,52 @@ struct Painter {
         nah = dilate4(any, 3);
     }
 
-    /// The sketch changed inside [x0, x1] x [y0, y1]: recompute its features there.
-    void sketchChanged(int x0, int y0, int x1, int y1) {
-        const int cx0 = std::max(0, x0 - 4), cy0 = std::max(0, y0 - 4);
-        const int cx1 = std::min(w - 1, x1 + 4), cy1 = std::min(h - 1, y1 + 4);
-        const int cw = cx1 - cx0 + 1, ch = cy1 - cy0 + 1;
-        std::vector<int32_t> a(size_t(cw) * ch), b(size_t(cw) * ch);
-        for (int y = 0; y < ch; ++y)
-            for (int x = 0; x < cw; ++x) {
-                a[size_t(y) * cw + x] = sw.at(cx0 + x, cy0 + y);
-                b[size_t(y) * cw + x] = sb.at(cx0 + x, cy0 + y);
+    /// The tile network's sketch features of the cells [x0, x1) x [y0, y1),
+    /// computed in tiles with a margin (each value depends on the sketch
+    /// within 2 cells only, and comes out the same on any window), so large
+    /// areas need no network pass over all of them at once.
+    void sketchFeaturesInto(int x0, int y0, int x1, int y1) {
+        constexpr int T = 128, R = 4;
+        std::vector<int32_t> a, b;
+        for (int ty = y0; ty < y1; ty += T)
+            for (int tx = x0; tx < x1; tx += T) {
+                const int ox1 = std::min(x1, tx + T), oy1 = std::min(y1, ty + T);
+                const int cx0 = std::max(0, tx - R), cy0 = std::max(0, ty - R);
+                const int cx1 = std::min(w, ox1 + R), cy1 = std::min(h, oy1 + R);
+                const int cw = cx1 - cx0, ch = cy1 - cy0;
+                a.resize(size_t(cw) * ch);
+                b.resize(size_t(cw) * ch);
+                for (int y = 0; y < ch; ++y)
+                    for (int x = 0; x < cw; ++x) {
+                        a[size_t(y) * cw + x] = sw.at(cx0 + x, cy0 + y);
+                        b[size_t(y) * cw + x] = sb.at(cx0 + x, cy0 + y);
+                    }
+                const nn::Act f = m.tiles.sketchFeatures(ch, cw, a.data(), b.data(), pool);
+                pool.run(f.c, [&](int c) {
+                    for (int y = ty; y < oy1; ++y)
+                        std::memcpy(sketchFeat.ch(c) + size_t(y) * w + tx, f.ch(c) + size_t(y - cy0) * cw + (tx - cx0),
+                                    sizeof(float) * size_t(ox1 - tx));
+                });
             }
+    }
+
+    /// The sketch changed at the cells of `changed` (all inside [x0, x1] x
+    /// [y0, y1]): recompute the features within 2 cells of them, by 64-cell
+    /// blocks that hold such a cell.
+    void sketchChanged(int x0, int y0, int x1, int y1, const Mask& changed) {
         timing::Scope tm("net: sketch features");
-        const nn::Act f = m.tiles.sketchFeatures(ch, cw, a.data(), b.data(), pool);
-        for (int c = 0; c < f.c; ++c)
-            for (int y = std::max(0, y0 - 2); y <= std::min(h - 1, y1 + 2); ++y)
-                for (int x = std::max(0, x0 - 2); x <= std::min(w - 1, x1 + 2); ++x)
-                    sketchFeat.ch(c)[size_t(y) * w + x] = f.ch(c)[size_t(y - cy0) * cw + (x - cx0)];
+        constexpr int B = 64;
+        const int ax0 = std::max(0, x0 - 2), ay0 = std::max(0, y0 - 2);
+        const int ax1 = std::min(w, x1 + 3), ay1 = std::min(h, y1 + 3);
+        for (int by = ay0 / B * B; by < ay1; by += B)
+            for (int bx = ax0 / B * B; bx < ax1; bx += B) {
+                const int ox0 = std::max(ax0, bx), oy0 = std::max(ay0, by);
+                const int ox1 = std::min(ax1, bx + B), oy1 = std::min(ay1, by + B);
+                bool any = false;
+                for (int y = std::max(0, oy0 - 2); y < std::min(h, oy1 + 2) && !any; ++y)
+                    for (int x = std::max(0, ox0 - 2); x < std::min(w, ox1 + 2) && !any; ++x) any = changed.at(x, y);
+                if (any) sketchFeaturesInto(ox0, oy0, ox1, oy1);
+            }
     }
 
     /// The window around the cells (rounded to multiples of 4) and the network's features there.
@@ -381,17 +413,23 @@ struct Painter {
                 for (int cx = 0; cx < cw; ++cx)
                     if ((cy % 2) * 2 + cx % 2 == phase && has[size_t(cy) * cw + cx]) todo.push_back(cy * cw + cx);
             check();
-            pool.run(static_cast<int>(todo.size()), [&](int j) {
+            // At most fillLive chunks at once (each holds a network window):
+            // the memory does not grow with the thread count.
+            const int n = static_cast<int>(todo.size()), live = std::max(1, std::min(n, fillLive));
+            std::atomic<int> next{0};
+            pool.run(live, [&](int) {
                 timing::Mute mute;
-                nn::Pool own(std::max(1, pool.threads() / static_cast<int>(todo.size())));
-                const int c = todo[size_t(j)], cx = c % cw, cy = c / cw;
-                const Rect r{std::max(0, cx * S - M), std::max(0, cy * S - M), std::min(w, (cx + 1) * S + M),
-                             std::min(h, (cy + 1) * S + M)};
-                Rng cr = stream(seed, key + 1 + uint64_t(c));
-                fill(g, cr, rounds, temperature, [&](int q) {
-                    const int x = q % w, y = q / w;
-                    return x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 || fixed(q);
-                }, rim, -1, -1, r, &own);
+                nn::Pool own(std::max(1, pool.threads() / live));
+                for (int j; (j = next.fetch_add(1)) < n;) {
+                    const int c = todo[size_t(j)], cx = c % cw, cy = c / cw;
+                    const Rect r{std::max(0, cx * S - M), std::max(0, cy * S - M), std::min(w, (cx + 1) * S + M),
+                                 std::min(h, (cy + 1) * S + M)};
+                    Rng cr = stream(seed, key + 1 + uint64_t(c));
+                    fill(g, cr, rounds, temperature, [&](int q) {
+                        const int x = q % w, y = q / w;
+                        return x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 || fixed(q);
+                    }, rim, -1, -1, r, &own);
+                }
             });
             if (from >= 0) done = from + (to - from) * (phase + 1) / 4;
         }
@@ -659,7 +697,7 @@ struct Painter {
             const Mask oldNah = nah;
             masks();
             for (size_t i = 0; i < nah.v.size(); ++i) nah.v[i] = oldNah.v[i] && !mm.v[i] && nah.v[i];
-            if (x1 >= 0) sketchChanged(x0, y0, x1, y1);
+            if (x1 >= 0) sketchChanged(x0, y0, x1, y1, mm);
             for (size_t i = 0; i < mm.v.size(); ++i) if (mm.v[i]) g.v[i] = open;
             fillChunked(g, rng, 5, .8, [&](int c) { return !mm.v[size_t(c)]; });
         }
@@ -768,14 +806,16 @@ struct Painter {
                 continue;
             }
             int x0 = w, y0 = h, x1 = -1, y1 = -1;
+            Mask changed(w, h, 0);
             for (size_t i = 0; i < sw.v.size(); ++i)
                 if (sw.v[i] != sw2.v[i]) {
+                    changed.v[i] = 1;
                     const int x = static_cast<int>(i) % w, y = static_cast<int>(i) / w;
                     x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
                 }
             sw = std::move(sw2);
             masks();
-            if (x1 >= 0) sketchChanged(x0, y0, x1, y1);
+            if (x1 >= 0) sketchChanged(x0, y0, x1, y1, changed);
             Mask mm = dilate4(painted, 4);
             for (size_t i = 0; i < mm.v.size(); ++i) {
                 if (wall.v[i] && !painted.v[i]) mm.v[i] = 0;
@@ -1191,6 +1231,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     Painter painter(m, sk, p, pool, progress);
     const int w = painter.w, h = painter.h;
     chunkSizes(w, h, painter.spotChunk, painter.fillChunk, painter.fillOverlap);
+    if (const char* e = std::getenv("OM_MAPGEN_LIVE")) painter.fillLive = std::max(1, std::atoi(e));   // measuring only
     Grid<int32_t> g(w, h, painter.open);
     stage.emplace("paint: fill");
     painter.fillChunked(g, rng, quality >= 2 ? 24 : 6, .95, [](int) { return false; }, 20, 0.0, .6);

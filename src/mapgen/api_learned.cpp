@@ -56,6 +56,9 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
     }
     try {
         if (threads <= 0) threads = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency()) / 2));
+        struct Release {   // the network's kept buffers go back to the system after the run
+            ~Release() { om::nn::bigRelease(); }
+        } release;
         om::nn::Pool pool(threads);
         om::gen::ProgressFn fn;
         if (progress) fn = [&](double f) { return progress(f, user) == 0; };

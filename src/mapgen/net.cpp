@@ -6,13 +6,110 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86_FP))) || defined(OM_FORCE_SSE)
 #include <emmintrin.h>
 #endif
 
 namespace om::nn {
+
+// ---------------------------------------------------------------------------
+// Large buffers
+
+namespace {
+constexpr size_t kBigBytes = size_t(1) << 20;
+
+#if defined(__linux__)
+/// Freed large blocks kept for reuse, by size class, up to a fixed total: a
+/// fresh mapping costs page faults on every use, the C library's heaps would
+/// keep everything. The limit does not depend on the thread count.
+constexpr size_t kKeepBytes = size_t(128) << 20;
+struct Keep {
+    std::mutex m;
+    std::map<size_t, std::vector<void*>> free;
+    size_t bytes = 0;
+};
+Keep& keep() {
+    static Keep* k = new Keep;   // never destroyed: blocks may be freed during exit
+    return *k;
+}
+/// Size class: rounded up to an eighth of the highest power of two below it.
+size_t sizeClass(size_t bytes) {
+    size_t top = 1;
+    while (top <= bytes / 2) top *= 2;
+    const size_t step = std::max<size_t>(4096, top / 8);
+    return (bytes + step - 1) / step * step;
+}
+#endif
+}  // namespace
+
+void* bigAlloc(size_t bytes) {
+    if (bytes == 0) bytes = 1;
+#if defined(__linux__)
+    if (bytes >= kBigBytes) {
+        const size_t cls = sizeClass(bytes);
+        {
+            Keep& k = keep();
+            std::lock_guard<std::mutex> lock(k.m);
+            auto it = k.free.find(cls);
+            if (it != k.free.end() && !it->second.empty()) {
+                void* p = it->second.back();
+                it->second.pop_back();
+                k.bytes -= cls;
+                return p;
+            }
+        }
+        void* p = mmap(nullptr, cls, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+        return p;
+    }
+#endif
+    void* p = std::malloc(bytes);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void bigFree(void* p, size_t bytes) noexcept {
+    if (!p) return;
+#if defined(__linux__)
+    if (bytes >= kBigBytes) {
+        const size_t cls = sizeClass(bytes);
+        if (cls <= kKeepBytes) {
+            Keep& k = keep();
+            std::lock_guard<std::mutex> lock(k.m);
+            if (k.bytes + cls <= kKeepBytes) {
+                try {
+                    k.free[cls].push_back(p);
+                    k.bytes += cls;
+                    return;
+                } catch (...) {
+                }
+            }
+        }
+        munmap(p, cls);
+        return;
+    }
+#else
+    (void)bytes;
+#endif
+    std::free(p);
+}
+
+void bigRelease() noexcept {
+#if defined(__linux__)
+    Keep& k = keep();
+    std::lock_guard<std::mutex> lock(k.m);
+    for (auto& [cls, list] : k.free)
+        for (void* p : list) munmap(p, cls);
+    k.free.clear();
+    k.bytes = 0;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic math
@@ -527,10 +624,11 @@ void gemm(int cout, int jn, const float* W, const float* Wp, const float* b, con
 }
 
 /// Zero-padded copy of x (pad cells on every side).
-std::vector<float> padded(const Act& x, int pad, Pool& pool) {
+Floats padded(const Act& x, int pad, Pool& pool) {
     const int ph = x.h + 2 * pad, pw = x.w + 2 * pad;
-    std::vector<float> o(size_t(x.c) * ph * pw, 0.f);
+    Floats o(size_t(x.c) * ph * pw);
     pool.run(x.c, [&](int c) {
+        std::memset(&o[size_t(c) * ph * pw], 0, sizeof(float) * size_t(ph) * pw);
         for (int y = 0; y < x.h; ++y)
             std::memcpy(&o[(size_t(c) * ph + y + pad) * pw + pad], x.ch(c) + size_t(y) * x.w, sizeof(float) * size_t(x.w));
     });
@@ -552,7 +650,7 @@ void Conv::load(const Weights& wt, const std::string& name, int in, int out, int
 Act Conv::operator()(const Act& x, Pool& pool) const {
     if (x.c != cin) throw std::runtime_error("conv: channel count mismatch");
     if (k == 1) {
-        Act y(cout, x.h, x.w);
+        Act y(cout, x.h, x.w, Act::Uninit{});
         std::vector<const float*> rows(static_cast<size_t>(cin));
         for (int c = 0; c < cin; ++c) rows[size_t(c)] = x.ch(c);
         gemm(cout, cin, w, packed.data(), b, rows, int(x.plane()), y.v.data(), pool);
@@ -560,19 +658,17 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
     }
     if (stride == k) {   // k x k, stride k, no padding: rearrange, then a 1x1 product
         const int oh = x.h / k, ow = x.w / k, P = oh * ow;
-        std::vector<float> col(size_t(cin) * k * k * P);
+        Floats col(size_t(cin) * k * k * P);
         std::vector<const float*> rows(size_t(cin) * k * k);
-        for (int c = 0; c < cin; ++c)
-            for (int ky = 0; ky < k; ++ky)
-                for (int kx = 0; kx < k; ++kx) {
-                    const size_t j = (size_t(c) * k + ky) * k + kx;
-                    float* d = col.data() + j * P;
-                    const float* s = x.ch(c);
-                    for (int yy = 0; yy < oh; ++yy)
-                        for (int xx = 0; xx < ow; ++xx) d[yy * ow + xx] = s[size_t(yy * k + ky) * x.w + xx * k + kx];
-                    rows[j] = d;
-                }
-        Act y(cout, oh, ow);
+        for (size_t j = 0; j < rows.size(); ++j) rows[j] = col.data() + j * P;
+        pool.run(cin * k * k, [&](int jj) {
+            const int c = jj / (k * k), ky = jj / k % k, kx = jj % k;
+            float* d = col.data() + size_t(jj) * P;
+            const float* s = x.ch(c);
+            for (int yy = 0; yy < oh; ++yy)
+                for (int xx = 0; xx < ow; ++xx) d[yy * ow + xx] = s[size_t(yy * k + ky) * x.w + xx * k + kx];
+        });
+        Act y(cout, oh, ow, Act::Uninit{});
         gemm(cout, cin * k * k, w, packed.data(), b, rows, P, y.v.data(), pool);
         return y;
     }
@@ -583,20 +679,21 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
     // (c, ky, kx) order, as before.
     gen::timing::Scope tm("nn: conv k x k");
     const int pad = k / 2, H = x.h, Wd = x.w, pw = Wd + 2 * pad, ph = H + 2 * pad;
-    std::vector<float> xp = padded(x, pad, pool);
+    Floats xp = padded(x, pad, pool);
     xp.resize(xp.size() + size_t(2 * pad) + 16, 0.f);   // the shifted rows of the last plane read a little past it
     const int P = H * pw;
     std::vector<const float*> rows(size_t(cin) * k * k);
     for (int c = 0; c < cin; ++c)
         for (int ky = 0; ky < k; ++ky)
             for (int kx = 0; kx < k; ++kx) rows[(size_t(c) * k + ky) * k + kx] = xp.data() + (size_t(c) * ph + ky) * pw + kx;
-    std::vector<float> wide(size_t(cout) * P);
+    Floats wide(size_t(cout) * P);
     gemm(cout, cin * k * k, w, packed.data(), b, rows, P, wide.data(), pool);
-    std::vector<float>().swap(xp);
-    Act y(cout, H, Wd);
-    for (int co = 0; co < cout; ++co)
+    Floats().swap(xp);
+    Act y(cout, H, Wd, Act::Uninit{});
+    pool.run(cout, [&](int co) {
         for (int yy = 0; yy < H; ++yy)
             std::memcpy(y.ch(co) + size_t(yy) * Wd, wide.data() + (size_t(co) * H + yy) * pw, sizeof(float) * size_t(Wd));
+    });
     return y;
 }
 
@@ -747,11 +844,11 @@ void Sep::operator()(Act& x, Pool& pool) const {
     // Each intermediate is freed as soon as the next one exists (memory on large maps).
     const int H = x.h, W = x.w;
     const int pw = W + 4, ph = H + 4;
-    Act d(c, H, W);
+    Act d(c, H, W, Act::Uninit{});
     {
-        std::vector<float> tp;
+        Floats tp;
         {
-            Act t(x.c, H, W);
+            Act t(x.c, H, W, Act::Uninit{});
             pool.run(x.c, [&](int ch) { std::memcpy(t.ch(ch), x.ch(ch), sizeof(float) * x.plane()); });
             groupNorm(t, ng, nb, pool);
             tp = padded(t, 2, pool);
@@ -868,7 +965,7 @@ void TileNet::load(const Weights& wt) {
 
 Act TileNet::sketchFeatures(int h, int w, const int32_t* wall, const int32_t* ground, Pool& pool) const {
     Pool::SerialBelow small(pool, size_t(h) * w, 256);
-    Act s(width, h, w);
+    Act s(width, h, w, Act::Uninit{});
     const size_t P = size_t(h) * w;
     pool.run(width, [&](int c) {
         float* d = s.ch(c);
