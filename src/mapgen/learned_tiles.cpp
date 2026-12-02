@@ -83,7 +83,11 @@ struct Painter {
     // chunks in parallel, each with its own random stream.
     int spotChunk = 0, fillChunk = 0;
     int fillOverlap = 24;     ///< cells a fill chunk reaches into its neighbours
-    int fillLive = 4;         ///< fill chunks painted at the same time, at most (memory)
+    /// Fill chunks painted at the same time, at most (memory: each holds a
+    /// network window). 8 on 64-bit: a chunk uses a share of the threads only
+    /// poorly (small network layers, serial sampling), so more chunks side by
+    /// side scale better; 32-bit keeps 4 for its address space.
+    int fillLive = sizeof(void*) >= 8 ? 8 : 4;
     uint64_t pieceKey = 0;    ///< counts the chunked calls, for their random streams
     // Lava rock (mapgen_netz_fels.Felsmaler): the plan per tile, the vocabulary's
     // rock/lava/seam tiles, the base patterns, and pair tables without a direct

@@ -125,10 +125,14 @@ independent work and the network never runs over the whole map at once
   128-cell chunks would run one chunk per phase, with a fifth more network
   work for the rims and no parallelism to win it back.
 
-- At most 4 fill chunks are painted at the same time (`fillLive`); each
-  gets a quarter of the threads. Every chunk holds a network window of its
-  own (about 80 MB at 128 cells plus rims), so the peak memory no longer
-  grows with the thread count. Which chunks run together does not change
+- At most 8 fill chunks (32-bit builds: 4) are painted at the same time
+  (`fillLive`); each gets its share of the threads. Every chunk holds a
+  network window of its own (about 40 MB at 128 cells plus rims), so the
+  peak memory does not grow with the thread count (1024x512: about 830 MB
+  during the fill with 8, 670 MB with 4). One chunk uses its threads only
+  poorly (small network layers, the sampling per cell is serial), so more
+  chunks side by side are faster: 1024x512, 8 threads, fill 34 s with 4,
+  27 s with 8 at once (oml#7). Which chunks run together does not change
   the map.
 
 `OM_MAPGEN_CHUNKS=spot,fill[,overlap]` (cell sizes, `0,0` = no chunks)
