@@ -374,6 +374,18 @@ It prints the tile hash as the tests compute it; at quality 0 (sketch only, no
 tiles) it hashes the sketch instead (`sketch hash`, one value wall + 16 *
 ground per sketch cell).
 
+For weighing speed against quality (oml#15) the round counts and windows can
+be overridden through the environment, for measuring only (unset = the
+built-in values; the map stays independent of threads and platform, only the
+values change): `OM_Q_FILL` network rounds of the first fill (fast 6, good
+24), `OM_Q_RIM` its window rim (20), `OM_Q_OVERLAP` the fill chunk overlap
+(24), `OM_Q_SPOT` / `OM_Q_SPOT_RIM` rounds and rim of a repaired spot (4 / 10),
+`OM_Q_PATCH` / `OM_Q_GAPS` at most this many patch / close-gaps passes (6 and
+8 / 4), `OM_Q_SCRAP` rounds when scraps are painted over (5), `OM_Q_SKETCH`
+the sketch network rounds (16), `OM_Q_CALM` the rounds of the calm-biomes
+draft (10; 0 skips the draft), `OM_Q_CAND` sketch candidates on maps up to
+128x128 (2).
+
 ## Same map everywhere
 
 The map depends only on profile, model, settings and seed — not on the

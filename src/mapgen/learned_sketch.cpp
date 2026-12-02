@@ -813,10 +813,10 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     const std::vector<Floats>* gBias = gradient ? &bias : nullptr;
 
     const double calmB = std::clamp(p.biomeCalm, 0.0, 1.0);
-    if (calmB > 0) {
+    if (calmB > 0 && tuneKnob("OM_Q_CALM", 10) > 0) {
         // Coarse to fine: a draft, the calm areas from it, then walls drawn to match.
         part.emplace("sketch: calm biomes");
-        auto [dw, dg] = drawFromNet(m, raster, ground0, want, rng, 10, pool, progress, fixedWalls, gBias);
+        auto [dw, dg] = drawFromNet(m, raster, ground0, want, rng, tuneKnob("OM_Q_CALM", 10), pool, progress, fixedWalls, gBias);
         dw = tidyWalls(dw, raster, rng);
         Rng r63 = stream(p.seed, 63);
         std::vector<Floats> pref4;
@@ -831,9 +831,9 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     bool have = false;
     double best = 0;
     Grid<int32_t> wall, ground;
-    for (int c = 0; c < (small ? 2 : 1); ++c) {
+    for (int c = 0; c < (small ? tuneKnob("OM_Q_CAND", 2) : 1); ++c) {
         part.emplace("sketch: network rounds");
-        auto [wv, gv] = drawFromNet(m, raster, ground0, want, rng, 16, pool, progress, fixedWalls, gBias);
+        auto [wv, gv] = drawFromNet(m, raster, ground0, want, rng, tuneKnob("OM_Q_SKETCH", 16), pool, progress, fixedWalls, gBias);
         part.emplace("sketch: tidy walls");
         wv = thinNorthEdges(tidyWalls(wv, raster, rng));
         if (p.coherence > 0) wv = extra::dropShortWalls(wv, static_cast<int>(12 + 16 * calmT), 0);

@@ -92,6 +92,8 @@ struct Painter {
     /// poorly (small network layers, serial sampling), so more chunks side by
     /// side scale better; 32-bit keeps 4 for its address space.
     int fillLive = sizeof(void*) >= 8 ? 8 : 4;
+    /// Network rounds and window rim of a repaired spot (patch, close gaps).
+    int spotRounds = tuneKnob("OM_Q_SPOT", 4), spotRim = tuneKnob("OM_Q_SPOT_RIM", 10);
     uint64_t pieceKey = 0;    ///< counts the chunked calls, for their random streams
     // Lava rock (mapgen_netz_fels.Felsmaler): the plan per tile, the vocabulary's
     // rock/lava/seam tiles, the base patterns, and pair tables without a direct
@@ -612,6 +614,7 @@ struct Painter {
 
     /// flicke: repaints unknown tile pairs, spot by spot.
     void patch(Grid<int32_t>& g, Rng& rng, int times = 6) {
+        times = std::min(times, tuneKnob("OM_Q_PATCH", times));
         for (int k = 0; k < times; ++k) {
             const Mask b = wrong(g);
             if (!b.any()) break;
@@ -636,7 +639,7 @@ struct Painter {
                     const int x = c % w - mr.x0, y = c / w - mr.y0;
                     return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
                 };
-                fill(g, r, 4, 1.0, [&](int c) { return !inside(c); }, 10, -1, -1, mr, own);
+                fill(g, r, spotRounds, 1.0, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
                 if (wrongCount(g, x0, y0, x1, y1) > before)
                     for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
             });
@@ -678,6 +681,7 @@ struct Painter {
     /// network tends to skip thin north edges, and a long cliff falls apart.
     /// A repainted spot is kept if it has fewer holes and no more unknown pairs.
     void closeGaps(Grid<int32_t>& g, Rng& rng, int times = 4) {
+        times = std::min(times, tuneKnob("OM_Q_GAPS", times));
         for (int k = 0; k < times; ++k) {
             const Mask b = holes(g);
             if (!b.any()) break;
@@ -703,7 +707,7 @@ struct Painter {
                     const int x = c % w - mr.x0, y = c / w - mr.y0;
                     return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
                 };
-                fill(g, r, 4, .9, [&](int c) { return !inside(c); }, 10, -1, -1, mr, own);
+                fill(g, r, spotRounds, .9, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
                 if (!(holesCount(g, x0, y0, x1, y1) < holesBefore && wrongCount(g, x0, y0, x1, y1) <= wrongBefore))
                     for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
             });
@@ -776,7 +780,7 @@ struct Painter {
             for (size_t i = 0; i < nah.v.size(); ++i) nah.v[i] = oldNah.v[i] && !mm.v[i] && nah.v[i];
             if (x1 >= 0) sketchChanged(x0, y0, x1, y1, mm);
             for (size_t i = 0; i < mm.v.size(); ++i) if (mm.v[i]) g.v[i] = open;
-            fillChunked(g, rng, 5, .8, [&](int c) { return !mm.v[size_t(c)]; });
+            fillChunked(g, rng, tuneKnob("OM_Q_SCRAP", 5), .8, [&](int c) { return !mm.v[size_t(c)]; });
         }
         masks();
     }
@@ -1325,10 +1329,12 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     Painter painter(m, sk, p, pool, progress);
     const int w = painter.w, h = painter.h;
     chunkSizes(w, h, painter.spotChunk, painter.fillChunk, painter.fillOverlap);
+    painter.fillOverlap = tuneKnob("OM_Q_OVERLAP", painter.fillOverlap);
     if (const char* e = std::getenv("OM_MAPGEN_LIVE")) painter.fillLive = std::max(1, std::atoi(e));   // measuring only
     Grid<int32_t> g(w, h, painter.open);
     stage.emplace("paint: fill");
-    painter.fillChunked(g, rng, quality >= 2 ? 24 : 6, .95, [](int) { return false; }, 20, 0.0, .6);
+    painter.fillChunked(g, rng, tuneKnob("OM_Q_FILL", quality >= 2 ? 24 : 6), .95, [](int) { return false; },
+                        tuneKnob("OM_Q_RIM", 20), 0.0, .6);
     painter.done = .6;
     stage.emplace("paint: patch");
     painter.patch(g, rng);

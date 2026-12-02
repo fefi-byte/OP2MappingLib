@@ -17,6 +17,7 @@
 #include "generate.hpp"
 #include "net.hpp"
 
+#include <cstdlib>
 #include <exception>
 #include <functional>
 
@@ -56,6 +57,13 @@ struct Cancelled : std::exception {
 
 /// Progress report 0..1; returns false to cancel.
 using ProgressFn = std::function<bool(double)>;
+
+/// Measuring only (oml#15): an environment variable `name` overrides a round
+/// count or window size of the learned generator; unset leaves `def`.
+inline int tuneKnob(const char* name, int def) {
+    const char* e = std::getenv(name);
+    return e && *e ? std::atoi(e) : def;
+}
 
 /// The sketch of a map: walls and grounds at half resolution, plus the zones.
 struct Sketch {
