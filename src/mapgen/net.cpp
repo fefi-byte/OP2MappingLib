@@ -1644,4 +1644,44 @@ void TileNet::project(const Act& hh, const std::vector<int>& idx, std::vector<fl
     });
 }
 
+std::string vectorPath() {
+    std::string s;
+#if !defined(OM_VEC)
+    s = "scalar";
+#elif defined(OM_FORCE_SSE) || (defined(_MSC_VER) && !defined(__clang__))
+    s = "SSE2 (intrinsics)";
+#elif defined(OM_DISPATCH)
+    s = haveAvx2() ? "AVX2 (run-time choice)" : "SSE2 (run-time choice, no AVX2)";
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__linux__)
+#ifdef OM_AVX512
+    if (haveAvx512())
+        s = "AVX-512 + AVX2 (run-time choice)";
+    else
+#endif
+        s = __builtin_cpu_supports("avx2") ? "AVX2 (run-time choice)" : "SSE2 (run-time choice, no AVX2)";
+#else
+    s = "vector types, no run-time choice";
+#endif
+    s += ", ";
+#if defined(__clang__) && defined(_MSC_VER)
+    s += "clang-cl " __clang_version__;
+#elif defined(__clang__)
+    s += "Clang " __clang_version__;
+#elif defined(__GNUC__)
+    s += "GCC " __VERSION__;
+#elif defined(_MSC_VER)
+    s += "MSVC " + std::to_string(_MSC_FULL_VER);
+#else
+    s += "unknown compiler";
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    s += ", x64";
+#elif defined(__i386__) || defined(_M_IX86)
+    s += ", x86";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    s += ", arm64";
+#endif
+    return s;
+}
+
 }  // namespace om::nn

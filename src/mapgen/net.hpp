@@ -38,6 +38,10 @@ double detExp(double x);
 double detLog(double x);    ///< natural log, x > 0
 float detErf(float x);
 
+/// The vector path the hot loops take in this build on this CPU, with the
+/// compiler, e.g. "AVX2 (run-time choice), clang-cl 19.1.0, x64" (for OM_MAPGEN_TIMES).
+std::string vectorPath();
+
 // ---------------------------------------------------------------------------
 // Threads
 

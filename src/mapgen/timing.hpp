@@ -132,17 +132,21 @@ private:
     std::chrono::steady_clock::time_point t0_;
 };
 
-/// Prints and clears the table (stderr).
-inline void report(const char* title) {
+/// Prints and clears the table (stderr), with an optional note line under the
+/// title. Flushes stderr: without a console (a GUI program on Windows) the
+/// C runtime buffers it fully, and the table would only appear at exit.
+inline void report(const char* title, const std::string& note = {}) {
     if (!on()) return;
     std::lock_guard<std::mutex> lk(lock());
     std::fprintf(stderr, "== %s\n", title);
+    if (!note.empty()) std::fprintf(stderr, "  %s\n", note.c_str());
     for (const Entry& e : table()) {
         std::fprintf(stderr, "  %*s%-*s %9.3f s %6d x", e.depth * 2, "", 36 - e.depth * 2, e.name.c_str(), e.seconds, e.calls);
         if (e.peak > 0) std::fprintf(stderr, "  peak %7.1f MB", e.peak);
         std::fprintf(stderr, "\n");
     }
     table().clear();
+    std::fflush(stderr);
 }
 
 }  // namespace om::gen::timing
