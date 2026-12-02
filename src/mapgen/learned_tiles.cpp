@@ -8,14 +8,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace om::gen {
 
@@ -78,9 +81,10 @@ struct Painter {
     double northBoost = kNorthBoost;
     double force = 1.0;       ///< kraft: extra pull towards wall tiles while closing gaps
     uint64_t seed;
-    // Map chunks (sizes from the map size only; 0 = the whole map at once):
-    // spots are repaired and open areas filled chunk by chunk, non-neighbouring
-    // chunks in parallel, each with its own random stream.
+    // From the map size only: spotChunk > 0 repairs spots in parallel (each
+    // with its own random stream, see forSpots), 0 one after another; open
+    // areas are filled in fillChunk-cell chunks, non-neighbouring chunks in
+    // parallel, each with its own random stream (0 = the whole map at once).
     int spotChunk = 0, fillChunk = 0;
     int fillOverlap = 24;     ///< cells a fill chunk reaches into its neighbours
     /// Fill chunks painted at the same time, at most (memory: each holds a
@@ -497,53 +501,109 @@ struct Painter {
         return dilate4(mm, d);
     }
 
-    /// Runs `run(spot, rng, pool)` for every non-empty spot in order. With map
-    /// chunks the spots go by chunk (the one holding the box's centre): four
-    /// phases of chunks that do not touch, each phase's chunks in parallel,
-    /// each chunk's spots in order with the chunk's own random stream (seed,
-    /// call, chunk) and a share of the threads (the network gives the same
-    /// numbers on any thread count). A spot reaches at most `reach` cells
-    /// beyond its box (reading and writing); one that would come too close to
-    /// a chunk of the same phase runs last, alone. So the result depends
-    /// neither on the thread count nor on timing.
+    /// Runs `run(spot, rng, pool)` for every non-empty spot. Without map
+    /// chunks (spotChunk 0, maps up to 128 cells a side) in list order with
+    /// the one random stream `rng`. Otherwise every spot has a random stream
+    /// of its own (seed, call, spot) and one thread, and starts as soon as
+    /// every earlier spot near it is done: a spot reads at most `reach` cells
+    /// and writes at most `write` cells beyond its box, so two spots whose
+    /// boxes lie more than reach + write cells apart cannot see each other,
+    /// and nearer ones keep their list order. The result is that of running
+    /// the spots one after another in list order, on any thread count and
+    /// with any timing. Of the spots ready at a time the largest go first.
+    /// (Until oml#14 the spots went by 64-cell map chunks in four phases, and
+    /// the heaviest chunk held up each phase: about 7 chunks ran at once.)
     template <class Run>
-    void forSpots(const std::vector<Spot>& list, Rng& rng, int reach, Run run) {
+    void forSpots(const std::vector<Spot>& list, Rng& rng, int reach, int write, Run run) {
         if (spotChunk <= 0) {
             for (const Spot& z : list)
                 if (!z.cells.empty()) run(z, rng, nullptr);
             return;
         }
         const uint64_t key = (++pieceKey) << 20;
-        const int S = spotChunk, cw = (w + S - 1) / S, ch = (h + S - 1) / S, half = S / 2;
-        std::vector<std::vector<int>> per(size_t(cw) * ch + 1);
-        for (size_t i = 0; i < list.size(); ++i) {
-            const Spot& z = list[i];
-            if (z.cells.empty()) continue;
-            const int cx = (z.minx + z.maxx) / 2 / S, cy = (z.miny + z.maxy) / 2 / S;
-            const bool near = z.minx - reach >= cx * S - half && z.maxx + reach < (cx + 1) * S + half &&
-                              z.miny - reach >= cy * S - half && z.maxy + reach < (cy + 1) * S + half;
-            per[near ? size_t(cy) * cw + cx : per.size() - 1].push_back(static_cast<int>(i));
+        std::vector<int> ids;
+        for (size_t i = 0; i < list.size(); ++i)
+            if (!list[i].cells.empty()) ids.push_back(static_cast<int>(i));
+        const int n = static_cast<int>(ids.size());
+        if (n == 0) return;
+        // Which earlier spots each spot waits for: boxes not more than
+        // reach + write cells apart (per axis, the larger gap counts). Found
+        // through 64-cell buckets that hold the spots' boxes.
+        const int gap = reach + write, B = 64, bw = (w + B - 1) / B, bh = (h + B - 1) / B;
+        std::vector<std::vector<int>> bucket(size_t(bw) * bh), after(static_cast<size_t>(n));
+        std::vector<int> wait(size_t(n), 0), seen(size_t(n), -1);
+        std::vector<int64_t> cost(static_cast<size_t>(n));
+        {
+            timing::Scope tm("spots: order");
+            for (int k = 0; k < n; ++k) {
+                const Spot& z = list[size_t(ids[size_t(k)])];
+                cost[size_t(k)] = int64_t(z.maxx - z.minx + 1 + 2 * write) * (z.maxy - z.miny + 1 + 2 * write);
+                const int qx0 = std::max(0, z.minx - gap) / B, qx1 = std::min(w - 1, z.maxx + gap) / B;
+                const int qy0 = std::max(0, z.miny - gap) / B, qy1 = std::min(h - 1, z.maxy + gap) / B;
+                for (int by = qy0; by <= qy1; ++by)
+                    for (int bx = qx0; bx <= qx1; ++bx)
+                        for (int j : bucket[size_t(by) * bw + bx]) {
+                            if (seen[size_t(j)] == k) continue;
+                            seen[size_t(j)] = k;
+                            const Spot& o = list[size_t(ids[size_t(j)])];
+                            const int dx = std::max({0, o.minx - z.maxx, z.minx - o.maxx});
+                            const int dy = std::max({0, o.miny - z.maxy, z.miny - o.maxy});
+                            if (std::max(dx, dy) > gap) continue;
+                            after[size_t(j)].push_back(k);
+                            ++wait[size_t(k)];
+                        }
+                for (int by = z.miny / B; by <= z.maxy / B; ++by)
+                    for (int bx = z.minx / B; bx <= z.maxx / B; ++bx) bucket[size_t(by) * bw + bx].push_back(k);
+            }
         }
-        std::optional<timing::Scope> tm;
-        tm.emplace("spots: by chunk");
-        for (int phase = 0; phase < 4; ++phase) {
-            std::vector<int> todo;
-            for (int cy = 0; cy < ch; ++cy)
-                for (int cx = 0; cx < cw; ++cx)
-                    if ((cy % 2) * 2 + cx % 2 == phase && !per[size_t(cy) * cw + cx].empty()) todo.push_back(cy * cw + cx);
-            check();
-            pool.run(static_cast<int>(todo.size()), [&](int j) {
-                timing::Mute mute;
-                nn::Pool own(std::max(1, pool.threads() / static_cast<int>(todo.size())));
-                own.setInt8(pool.int8());
-                const int c = todo[size_t(j)];
-                Rng r = stream(seed, key + 1 + uint64_t(c));
-                for (int i : per[size_t(c)]) run(list[size_t(i)], r, &own);
-            });
-        }
-        tm.emplace("spots: alone");
-        Rng r = stream(seed, key);
-        for (int i : per.back()) { timing::Scope one("spots: alone, each"); run(list[size_t(i)], r, nullptr); }
+        // Ready spots in a heap, the largest box on top (then the earlier one).
+        auto lower = [&](int a, int b) { return cost[size_t(a)] != cost[size_t(b)] ? cost[size_t(a)] < cost[size_t(b)] : a > b; };
+        std::vector<int> ready;
+        for (int k = 0; k < n; ++k)
+            if (wait[size_t(k)] == 0) ready.push_back(k);
+        std::make_heap(ready.begin(), ready.end(), lower);
+        std::mutex mu;
+        std::condition_variable cv;
+        int left = n;
+        bool stop = false;
+        const std::thread::id caller = std::this_thread::get_id();
+        timing::Scope tm("spots: parallel");
+        pool.run(pool.threads(), [&](int) {
+            timing::Mute mute;
+            nn::Pool own(1);
+            own.setInt8(pool.int8());
+            const bool main = std::this_thread::get_id() == caller;
+            std::unique_lock<std::mutex> lk(mu);
+            for (;;) {
+                cv.wait(lk, [&] { return stop || left == 0 || !ready.empty(); });
+                if (stop || left == 0) return;
+                std::pop_heap(ready.begin(), ready.end(), lower);
+                const int k = ready.back();
+                ready.pop_back();
+                lk.unlock();
+                // Only the generating thread asks whether to go on.
+                if (main && progress && !progress(done)) {
+                    lk.lock();
+                    stop = true;
+                    cv.notify_all();
+                    return;
+                }
+                Rng r = stream(seed, key + 1 + uint64_t(ids[size_t(k)]));
+                run(list[size_t(ids[size_t(k)])], r, &own);
+                lk.lock();
+                --left;
+                int woken = 0;
+                for (int s : after[size_t(k)])
+                    if (--wait[size_t(s)] == 0) {
+                        ready.push_back(s);
+                        std::push_heap(ready.begin(), ready.end(), lower);
+                        ++woken;
+                    }
+                if (left == 0 || woken > 1) cv.notify_all();
+                else if (woken == 1) cv.notify_one();
+            }
+        });
+        if (stop) throw Cancelled();
     }
 
     /// flicke: repaints unknown tile pairs, spot by spot.
@@ -554,7 +614,7 @@ struct Painter {
             const int d = 1 + k / 2;
             std::vector<Spot> spots;
             { timing::Scope tm("spots: find"); spots = spotsOf(b); }
-            forSpots(spots, rng, d + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
+            forSpots(spots, rng, d + 14, d, [&](const Spot& z, Rng& r, nn::Pool* own) {
                 const int y0 = std::max(z.miny - 8, 0), x0 = std::max(z.minx - 8, 0);
                 const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
                 Rect mr;
@@ -621,7 +681,7 @@ struct Painter {
             force = 3.0 * double(1 << k);
             std::vector<Spot> spots;
             { timing::Scope tm("spots: find"); spots = spotsOf(b); }
-            forSpots(spots, rng, 2 + 14, [&](const Spot& z, Rng& r, nn::Pool* own) {
+            forSpots(spots, rng, 2 + 14, 2, [&](const Spot& z, Rng& r, nn::Pool* own) {
                 Rect mr;
                 const Mask mm = grown(z, 2, mr);
                 const int y0 = std::max(z.miny - 8, 0) / 2 * 2, x0 = std::max(z.minx - 8, 0) / 2 * 2;
@@ -1236,9 +1296,9 @@ void decorate(Canvas& c, BlendMap& bm, const LearnedModel& m, const Params& p, M
 }  // namespace
 
 /// Map chunks of the painting, from the map size only (never from the thread
-/// count): spots are repaired in 64-cell chunks once a side exceeds 128 cells
-/// (up to 128 x 128 the map stays one piece, as before), open areas are
-/// filled in 128-cell chunks once a side exceeds 256 cells.
+/// count): spots are repaired in parallel once a side exceeds 128 cells
+/// (up to 128 x 128 one after another, as before), open areas are filled in
+/// 128-cell chunks once a side exceeds 256 cells.
 static void chunkSizes(int w, int h, int& spot, int& fill, int& overlap) {
     const char* e = std::getenv("OM_MAPGEN_CHUNKS");   // measuring only: "spot,fill[,overlap]"
     if (e && *e) {

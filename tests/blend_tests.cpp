@@ -730,7 +730,7 @@ int main(int argc, char** argv) {
             om_mapgen_settings_free(f);
         }
         // Painted in map chunks (a side over 256 cells: 128-cell fill chunks,
-        // 64-cell repair chunks; tests/vectors/mapgen_learned_chunks.json):
+        // repairs spot by spot in parallel; tests/vectors/mapgen_learned_chunks.json):
         // the same map for any thread count.
         {
             om_mapgen_settings* f = om_mapgen_settings_create("learned");
@@ -757,7 +757,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(chunks[0] == chunks[1] && chunks[0] == chunks[2]);
-            CHECK(chunks[0] == "8a1852ed2b84c97b");
+            CHECK(chunks[0] == "744e812f1ba501cd");
             om_mapgen_settings_free(f);
         }
         // Sketch only: no tiles, a sketch with walls. Golden sketch

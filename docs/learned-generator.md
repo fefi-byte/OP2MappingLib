@@ -106,14 +106,22 @@ independent work and the network never runs over the whole map at once
   seam can still be mended on both sides. A chunk reads at most 47 cells
   beyond itself (overlap 24, window rim 20, rounded); two chunks of the same
   phase lie a chunk (128 cells) apart, more than both their reaches.
-- **Repairs** (unknown tile pairs, holes in the sketched walls) go by spot as
-  before, but grouped into 64x64-cell chunks (the chunk holding the centre of
-  the spot's box) once a side is longer than 128 cells, again in four phases
-  of chunks that do not touch. A spot that reaches too close to a chunk of
-  the same phase runs at the end, alone. The seams between chunks get no
-  special treatment beyond that: the repairs that follow the filling see
-  the whole map and fix unknown pairs across chunk borders like anywhere else.
-- Every chunk draws from a random stream of its own (seed, call, chunk), and
+- **Repairs** (unknown tile pairs, holes in the sketched walls) go by spot
+  as before; once a side is longer than 128 cells the spots run in parallel
+  (`forSpots`, since oml#14). A spot reads at most `reach` cells beyond its
+  box (patching: grow + 14, closing gaps: 16) and writes at most its grow
+  (1-4 cells, closing gaps 2). Two spots whose boxes lie more than read +
+  write reach apart cannot see each other; nearer ones keep their list
+  order: a spot starts as soon as every earlier spot near it is done (a
+  dependency graph built over 64-cell buckets). Every spot draws from a
+  random stream of its own (seed, call, spot) and runs on one thread; of
+  the ready spots the largest box goes first. The map is the one the spots
+  would give one after another in list order, on any thread count and with
+  any timing. Until oml#14 the spots were grouped into 64x64-cell chunks in
+  four phases of chunks that do not touch; each phase waited for its
+  heaviest chunk, so on average only about 7 chunks ran at once (oml#7) and
+  more than 8 threads hardly helped.
+- Every fill chunk draws from a random stream of its own (seed, call, chunk), and
   the chunk layout follows the map size only, never the thread count or the
   CPU. Each chunk gets a share of the threads; the network gives the same
   numbers on any thread count. So the map stays the same for any thread
@@ -137,7 +145,8 @@ independent work and the network never runs over the whole map at once
   27 s with 8 at once (oml#7). Which chunks run together does not change
   the map.
 
-`OM_MAPGEN_CHUNKS=spot,fill[,overlap]` (cell sizes, `0,0` = no chunks)
+`OM_MAPGEN_CHUNKS=spot,fill[,overlap]` (spot: 0 = repairs one after another, any other
+value = in parallel; fill: chunk size, `0,0` = no chunks)
 overrides the sizes for measuring, `OM_MAPGEN_LIVE=n` the number of fill
 chunks at the same time.
 
@@ -326,9 +335,10 @@ does quickly. Changes, all with the same maps (same hashes):
 395 s, with AVX2 and the world plan 221 s; finishing (objects, rocks) then
 26.5 s -> 1.1 s (Linux GCC 8.4 s -> 1.1 s). The machine was heavily loaded
 by other work during these runs, so only the ratios count. The stages
-`spots: by chunk / alone` (patching and closing gaps), `walls: scraps /
+`spots: order / parallel` (patching and closing gaps; before oml#14
+`spots: by chunk / alone`), `walls: scraps /
 terraces` and `finish: specks / objects, rocks / ...` show in the timing
-table; no spot of 1024x512 had to run alone.
+table.
 
 The sketch network did not get faster with more threads on Windows
 (1024x512: about 34 s for the sketch with 8 and with 16 threads on an
