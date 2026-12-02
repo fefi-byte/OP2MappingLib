@@ -34,11 +34,14 @@ namespace om::nn {
 namespace {
 constexpr size_t kBigBytes = size_t(1) << 20;
 
-#if defined(__linux__)
 /// Freed large blocks kept for reuse, by size class, up to a total set per
-/// run (bigKeep): a fresh mapping costs page faults on every use, the C
-/// library's heaps would keep everything. The limit does not depend on the
-/// thread count.
+/// run (bigKeep): a fresh block from the system costs a page fault on every
+/// page at first use. On Windows the C runtime hands blocks this large
+/// straight to VirtualAlloc and back to the system when freed, so every layer
+/// of a network on a large map faulted in (and zeroed) tens of megabytes
+/// again; such faults hardly get faster with more threads. The C library's
+/// heaps on Linux would keep everything instead. The limit does not depend on
+/// the thread count.
 struct Keep {
     std::mutex m;
     std::map<size_t, std::vector<void*>> free;
@@ -55,12 +58,26 @@ size_t sizeClass(size_t bytes) {
     const size_t step = std::max<size_t>(4096, top / 8);
     return (bytes + step - 1) / step * step;
 }
+void* sysAlloc(size_t bytes) {
+#if defined(__linux__)
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+#else
+    return std::malloc(bytes);
 #endif
+}
+void sysFree(void* p, size_t bytes) noexcept {
+#if defined(__linux__)
+    munmap(p, bytes);
+#else
+    (void)bytes;
+    std::free(p);
+#endif
+}
 }  // namespace
 
 void* bigAlloc(size_t bytes) {
     if (bytes == 0) bytes = 1;
-#if defined(__linux__)
     if (bytes >= kBigBytes) {
         const size_t cls = sizeClass(bytes);
         {
@@ -74,11 +91,10 @@ void* bigAlloc(size_t bytes) {
                 return p;
             }
         }
-        void* p = mmap(nullptr, cls, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) throw std::bad_alloc();
+        void* p = sysAlloc(cls);
+        if (!p) throw std::bad_alloc();
         return p;
     }
-#endif
     void* p = std::malloc(bytes);
     if (!p) throw std::bad_alloc();
     return p;
@@ -86,7 +102,6 @@ void* bigAlloc(size_t bytes) {
 
 void bigFree(void* p, size_t bytes) noexcept {
     if (!p) return;
-#if defined(__linux__)
     if (bytes >= kBigBytes) {
         const size_t cls = sizeClass(bytes);
         {
@@ -101,35 +116,26 @@ void bigFree(void* p, size_t bytes) noexcept {
                 }
             }
         }
-        munmap(p, cls);
+        sysFree(p, cls);
         return;
     }
-#else
-    (void)bytes;
-#endif
     std::free(p);
 }
 
 void bigKeep(size_t bytes) noexcept {
-#if defined(__linux__)
     Keep& k = keep();
     std::lock_guard<std::mutex> lock(k.m);
     k.limit = std::max(k.limit, bytes);
-#else
-    (void)bytes;
-#endif
 }
 
 void bigRelease() noexcept {
-#if defined(__linux__)
     Keep& k = keep();
     std::lock_guard<std::mutex> lock(k.m);
     for (auto& [cls, list] : k.free)
-        for (void* p : list) munmap(p, cls);
+        for (void* p : list) sysFree(p, cls);
     k.free.clear();
     k.bytes = 0;
     k.limit = size_t(16) << 20;
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,30 +1320,48 @@ OM_HOT_FN(double, laneSquares, (const float* v, size_t n, double mean), (v, n, m
 
 }  // namespace
 
-void groupNorm(Act& x, const float* gamma, const float* beta, Pool& pool) {
-    gen::timing::Scope tm("nn: group norm");
+namespace {
+
+/// Mean and 1 / deviation of each of the 8 groups of x (GroupNorm, eps 1e-5):
+/// per channel in parallel, then per group in channel order.
+void groupStats(const Act& x, Pool& pool, double* mean, double* inv) {
     const int groups = 8, per = x.c / groups;
     const size_t P = x.plane();
-    // Per channel in parallel, then per group in channel order.
     std::vector<double> part(static_cast<size_t>(x.c));
     pool.run(x.c, [&](int c) { part[size_t(c)] = laneSum(x.ch(c), P, 0.0); });
-    std::vector<double> mean(groups), inv(groups);
     for (int g = 0; g < groups; ++g) {
         double s = 0;
         for (int c = g * per; c < (g + 1) * per; ++c) s += part[size_t(c)];
-        mean[size_t(g)] = s / (double(per) * double(P));
+        mean[g] = s / (double(per) * double(P));
     }
-    pool.run(x.c, [&](int c) { part[size_t(c)] = laneSquares(x.ch(c), P, mean[size_t(c / per)]); });
+    pool.run(x.c, [&](int c) { part[size_t(c)] = laneSquares(x.ch(c), P, mean[c / per]); });
     for (int g = 0; g < groups; ++g) {
         double s = 0;
         for (int c = g * per; c < (g + 1) * per; ++c) s += part[size_t(c)];
-        inv[size_t(g)] = 1.0 / std::sqrt(s / (double(per) * double(P)) + 1e-5);
+        inv[g] = 1.0 / std::sqrt(s / (double(per) * double(P)) + 1e-5);
     }
+}
+
+/// The normalised value of channel c: (s - m) * sc + sh, as float.
+struct NormOf {
+    float m, sc, sh;
+    NormOf(const double* mean, const double* inv, const float* gamma, const float* beta, int c, int per)
+        : m(static_cast<float>(mean[c / per])), sc(static_cast<float>(inv[c / per]) * gamma[c]), sh(beta[c]) {}
+    float operator()(float s) const { return (s - m) * sc + sh; }
+};
+
+}  // namespace
+
+void groupNorm(Act& x, const float* gamma, const float* beta, Pool& pool) {
+    gen::timing::Scope tm("nn: group norm");
+    const int per = x.c / 8;
+    const size_t P = x.plane();
+    double mean[8], inv[8];
+    groupStats(x, pool, mean, inv);
     pool.run(x.c, [&](int c) {
         float* s = x.ch(c);
-        const int g = c / per;
-        const float m = static_cast<float>(mean[size_t(g)]), sc = static_cast<float>(inv[size_t(g)]) * gamma[c], sh = beta[c];
-        for (size_t p = 0; p < P; ++p) s[p] = (s[p] - m) * sc + sh;
+        const NormOf f(mean, inv, gamma, beta, c, per);
+        for (size_t p = 0; p < P; ++p) s[p] = f(s[p]);
     });
 }
 
@@ -1424,32 +1448,68 @@ void Sep::load(const Weights& wt, const std::string& name, int channels) {
 }
 
 void Sep::operator()(Act& x, Pool& pool) const {
-    // Each intermediate is freed as soon as the next one exists (memory on large maps).
+    // Two passes over the planes instead of one per step: on large maps the
+    // planes are far larger than the caches, and the steps were bound by
+    // memory, not by the arithmetic (so more threads did not help).
     const int H = x.h, W = x.w;
     const int pw = W + 4, ph = H + 4;
+    const size_t P = x.plane();
     Act d(c, H, W, Act::Uninit{});
     {
-        Floats tp;
+        // GroupNorm of x straight into a zero-padded copy, then the depthwise 5x5.
+        Floats tp(size_t(c) * ph * pw);
         {
-            Act t(x.c, H, W, Act::Uninit{});
-            pool.run(x.c, [&](int ch) { std::memcpy(t.ch(ch), x.ch(ch), sizeof(float) * x.plane()); });
-            groupNorm(t, ng, nb, pool);
-            tp = padded(t, 2, pool);
+            gen::timing::Scope tm("nn: group norm");
+            const int per = c / 8;
+            double mean[8], inv[8];
+            groupStats(x, pool, mean, inv);
+            pool.run(c, [&](int ch) {
+                const NormOf f(mean, inv, ng, nb, ch, per);
+                float* o = &tp[size_t(ch) * ph * pw];
+                std::memset(o, 0, sizeof(float) * size_t(pw) * 2);
+                for (int y = 0; y < H; ++y) {
+                    float* row = o + size_t(y + 2) * pw;
+                    const float* s = x.ch(ch) + size_t(y) * W;
+                    row[0] = row[1] = 0.f;
+                    for (int xx = 0; xx < W; ++xx) row[xx + 2] = f(s[xx]);
+                    row[W + 2] = row[W + 3] = 0.f;
+                }
+                std::memset(o + size_t(H + 2) * pw, 0, sizeof(float) * size_t(pw) * 2);
+            });
         }
         gen::timing::Scope tm("nn: depthwise 5x5");
         pool.run(c, [&](int ch) {   // depthwise 5x5, padding 2, terms in (ky, kx) order
             dwChannel(&tp[size_t(ch) * ph * pw], d.ch(ch), aw + size_t(ch) * 25, ab[ch], H, W, pw);
         });
     }
-    Act e = b(d, pool);
-    d = Act();
-    gelu(e, pool);
-    const Act f = cc(e, pool);
-    e = Act();
-    pool.run(x.c, [&](int ch) {
-        float* dst = x.ch(ch);
-        const float* src = f.ch(ch);
-        for (size_t i = 0; i < x.plane(); ++i) dst[i] += src[i];
+    // x += cc(gelu(b(d))), strip by strip of pixels: the 2c-channel middle
+    // stays in the cache of the thread. Every value is the same sum in the
+    // same order as with whole planes.
+    gen::timing::Scope tm("nn: 1x1, gelu, 1x1");
+    const int c2 = b.cout;
+    int strip = std::max(64, (32768 / c2) / 16 * 16);
+    const int want = 3 * pool.threads();
+    while (strip > 64 && (P + size_t(strip) - 1) / size_t(strip) < size_t(want)) strip /= 2;
+    const int strips = static_cast<int>((P + size_t(strip) - 1) / size_t(strip));
+    pool.run(strips, [&](int si) {
+        const size_t p0 = size_t(si) * size_t(strip);
+        const int n = static_cast<int>(std::min(P - p0, size_t(strip)));
+        thread_local std::vector<float> buf;
+        thread_local std::vector<const float*> rows;
+        buf.resize(size_t(c2 + c) * size_t(strip));
+        rows.resize(size_t(std::max(c, c2)));
+        float* e = buf.data();
+        float* f = e + size_t(c2) * n;
+        for (int j = 0; j < c; ++j) rows[size_t(j)] = d.ch(j) + p0;
+        gemmBlock(0, c2, 0, n, c, b.w, b.packed.data(), b.b, rows.data(), n, e);
+        for (int j = 0; j < c2; ++j) geluRow(e + size_t(j) * n, size_t(n));
+        for (int j = 0; j < c2; ++j) rows[size_t(j)] = e + size_t(j) * n;
+        gemmBlock(0, c, 0, n, c2, cc.w, cc.packed.data(), cc.b, rows.data(), n, f);
+        for (int ch = 0; ch < c; ++ch) {
+            float* dst = x.ch(ch) + p0;
+            const float* src = f + size_t(ch) * n;
+            for (int i = 0; i < n; ++i) dst[i] += src[i];
+        }
     });
 }
 

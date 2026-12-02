@@ -127,10 +127,14 @@ independent work and the network never runs over the whole map at once
   128-cell chunks would run one chunk per phase, with a fifth more network
   work for the rims and no parallelism to win it back.
 
-- At most 4 fill chunks are painted at the same time (`fillLive`); each
-  gets a quarter of the threads. Every chunk holds a network window of its
-  own (about 80 MB at 128 cells plus rims), so the peak memory no longer
-  grows with the thread count. Which chunks run together does not change
+- At most 8 fill chunks (32-bit builds: 4) are painted at the same time
+  (`fillLive`); each gets its share of the threads. Every chunk holds a
+  network window of its own (about 40 MB at 128 cells plus rims), so the
+  peak memory does not grow with the thread count (1024x512: about 830 MB
+  during the fill with 8, 670 MB with 4). One chunk uses its threads only
+  poorly (small network layers, the sampling per cell is serial), so more
+  chunks side by side are faster: 1024x512, 8 threads, fill 34 s with 4,
+  27 s with 8 at once (oml#7). Which chunks run together does not change
   the map.
 
 `OM_MAPGEN_CHUNKS=spot,fill[,overlap]` (cell sizes, `0,0` = no chunks)
@@ -325,6 +329,24 @@ by other work during these runs, so only the ratios count. The stages
 `spots: by chunk / alone` (patching and closing gaps), `walls: scraps /
 terraces` and `finish: specks / objects, rocks / ...` show in the timing
 table; no spot of 1024x512 had to run alone.
+
+The sketch network did not get faster with more threads on Windows
+(1024x512: about 34 s for the sketch with 8 and with 16 threads on an
+8-core PC). Two causes, both fixed with the same maps:
+
+- the cache of freed large buffers (`bigAlloc`/`bigKeep`) existed on Linux
+  only. On Windows the C runtime hands blocks of a megabyte and more straight
+  to the system and back, so every layer faulted in and zeroed its planes
+  again (up to 64 MB each); page faults hardly scale with threads. The
+  cache now works on every platform;
+- each `Sep` block made about ten passes over planes far larger than the
+  caches (copy, three for GroupNorm, padding, depthwise, two products, GELU,
+  residual). GroupNorm now writes straight into the padded copy, and
+  1x1 -> GELU -> 1x1 -> residual runs per strip of pixels with the
+  2c-channel middle in the thread's cache.
+
+x64 DLL under 64-bit Wine, 8 threads, loaded machine: sketch network
+46.5 s -> 19.4 s, sketch 57.7 s -> 29.0 s (same hash 9da9d3bf460a81f7).
 
 ### Measuring
 
