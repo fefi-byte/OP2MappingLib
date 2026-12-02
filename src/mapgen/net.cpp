@@ -15,7 +15,10 @@
 #if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86_FP))) || defined(OM_FORCE_SSE)
 #include <emmintrin.h>
 #endif
-#if defined(__clang__) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>   // the int8 products (SSE2, AVX2, AVX-512 BW; chosen at run time)
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -701,6 +704,422 @@ Floats padded(const Act& x, int pad, Pool& pool) {
     return o;
 }
 
+// ---------------------------------------------------------------------------
+// int8 products (quality fast and sketch; see "int8" in docs/learned-generator.md)
+//
+// Weights: int8 per output row with a float scale (max |w| / 127). Inputs:
+// int8 per pixel (column) with a float scale (max over the column's rows of
+// |x| / 127), made on the fly. The sum over j is an exact int32 (|sum| <=
+// jn * 127 * 127 < 2^31), so its order does not matter and every path (scalar,
+// SSE2, AVX2, AVX-512) gives the same integer; the float steps after it are
+// the same few operations everywhere: out = (float(acc) * sw[co]) * sx[p] + b[co].
+// The int8 values are kept as int16 in pairs of j side by side, as pmaddwd
+// wants them (two products summed into one int32 per pixel).
+
+/// q = x * inv rounded half away from zero, clamped to [-127, 127] (branch-free,
+/// so the compiler can vectorise it; the same float operations either way).
+inline int32_t quant1(float x, float inv) {
+    const float v = x * inv;
+    const float r = v + (v < 0.f ? -0.5f : 0.5f);
+    const float c = r > 127.f ? 127.f : (r < -127.f ? -127.f : r);
+    return static_cast<int32_t>(c);   // truncation
+}
+
+
+/// rows (jn float rows of P pixels) -> X: int16 [jp][P2][2] (jp = j / 2, odd jn
+/// padded with a zero row), sx[p] = max_j |x| / 127 (0 for an all-zero column).
+/// Columns P..P2 are zero. Scalar code; the vector variants below do the same
+/// float operations per value (max is exact, so its order does not matter).
+void quantScalar(const float* const* rows, int jn, int p0, int p1, int P2, int16_t* X, float* sx) {
+    for (int p = p0; p < p1; ++p) {
+        float m = 0.f;
+        for (int j = 0; j < jn; ++j) {
+            const float a = std::fabs(rows[j][p]);
+            m = a > m ? a : m;
+        }
+        sx[p] = m > 0.f ? m / 127.f : 0.f;
+        const float inv = m > 0.f ? 127.f / m : 0.f;
+        for (int j = 0; j < jn; j += 2) {
+            int16_t* d = X + (size_t(j / 2) * P2 + p) * 2;
+            d[0] = static_cast<int16_t>(quant1(rows[j][p], inv));
+            d[1] = j + 1 < jn ? static_cast<int16_t>(quant1(rows[j + 1][p], inv)) : int16_t(0);
+        }
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__)
+/// SSE2: 4 pixels at a time; returns where it stopped.
+int quantSse2(const float* const* rows, int jn, int p0, int p1, int P2, int16_t* X, float* sx) {
+    const __m128 sign = _mm_set1_ps(-0.f), zero = _mm_setzero_ps(), half = _mm_set1_ps(0.5f), mhalf = _mm_set1_ps(-0.5f);
+    const __m128 hi = _mm_set1_ps(127.f), lo = _mm_set1_ps(-127.f), k127 = _mm_set1_ps(127.f);
+    const __m128i low16 = _mm_set1_epi32(0xffff);
+    auto q = [&](__m128 x, __m128 inv) {
+        const __m128 v = _mm_mul_ps(x, inv);
+        const __m128 neg = _mm_cmplt_ps(v, zero);
+        const __m128 r = _mm_add_ps(v, _mm_or_ps(_mm_and_ps(neg, mhalf), _mm_andnot_ps(neg, half)));
+        return _mm_cvttps_epi32(_mm_min_ps(_mm_max_ps(r, lo), hi));
+    };
+    int p = p0;
+    for (; p + 4 <= p1; p += 4) {
+        __m128 m = zero;
+        for (int j = 0; j < jn; ++j) m = _mm_max_ps(m, _mm_andnot_ps(sign, _mm_loadu_ps(rows[j] + p)));
+        const __m128 pos = _mm_cmpgt_ps(m, zero);
+        _mm_storeu_ps(sx + p, _mm_and_ps(pos, _mm_div_ps(m, k127)));
+        const __m128 inv = _mm_and_ps(pos, _mm_div_ps(k127, m));
+        for (int j = 0; j < jn; j += 2) {
+            const __m128i a = q(_mm_loadu_ps(rows[j] + p), inv);
+            const __m128i b = j + 1 < jn ? q(_mm_loadu_ps(rows[j + 1] + p), inv) : _mm_setzero_si128();
+            const __m128i pr = _mm_or_si128(_mm_and_si128(a, low16), _mm_slli_epi32(b, 16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(X + (size_t(j / 2) * P2 + p) * 2), pr);
+        }
+    }
+    return p;
+}
+#define OM_QUANT_SSE2 1
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
+/// AVX2: 8 pixels at a time; returns where it stopped.
+__attribute__((target("avx2"), noinline)) int quantAvx2(const float* const* rows, int jn, int p0, int p1, int P2,
+                                                        int16_t* X, float* sx) {
+    const __m256 sign = _mm256_set1_ps(-0.f), zero = _mm256_setzero_ps(), half = _mm256_set1_ps(0.5f),
+                 mhalf = _mm256_set1_ps(-0.5f), hi = _mm256_set1_ps(127.f), lo = _mm256_set1_ps(-127.f),
+                 k127 = _mm256_set1_ps(127.f);
+    const __m256i low16 = _mm256_set1_epi32(0xffff);
+    int p = p0;
+    for (; p + 8 <= p1; p += 8) {
+        __m256 m = zero;
+        for (int j = 0; j < jn; ++j) m = _mm256_max_ps(m, _mm256_andnot_ps(sign, _mm256_loadu_ps(rows[j] + p)));
+        const __m256 pos = _mm256_cmp_ps(m, zero, _CMP_GT_OQ);
+        _mm256_storeu_ps(sx + p, _mm256_and_ps(pos, _mm256_div_ps(m, k127)));
+        const __m256 inv = _mm256_and_ps(pos, _mm256_div_ps(k127, m));
+        for (int j = 0; j < jn; j += 2) {
+            __m256i a, b = _mm256_setzero_si256();
+            {
+                const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(rows[j] + p), inv);
+                const __m256 r = _mm256_add_ps(v, _mm256_blendv_ps(half, mhalf, _mm256_cmp_ps(v, zero, _CMP_LT_OQ)));
+                a = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(r, lo), hi));
+            }
+            if (j + 1 < jn) {
+                const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(rows[j + 1] + p), inv);
+                const __m256 r = _mm256_add_ps(v, _mm256_blendv_ps(half, mhalf, _mm256_cmp_ps(v, zero, _CMP_LT_OQ)));
+                b = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(r, lo), hi));
+            }
+            const __m256i pr = _mm256_or_si256(_mm256_and_si256(a, low16), _mm256_slli_epi32(b, 16));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(X + (size_t(j / 2) * P2 + p) * 2), pr);
+        }
+    }
+    return p;
+}
+#define OM_QUANT_AVX2 1
+#endif
+
+/// The float step after the integer sum, the same in every path.
+inline float dequant1(int32_t acc, float sw, float sx, float b) { return (static_cast<float>(acc) * sw) * sx + b; }
+
+/// Scalar rows [co0, co1) x pixels [p0, p1).
+void qgemmScalar(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, const float* sw, const float* b,
+                 const int16_t* X, int P2, const float* sx, int P, float* out) {
+    for (int co = co0; co < co1; ++co) {
+        const int16_t* w = Wq + size_t(co) * jp * 2;
+        for (int p = p0; p < p1; ++p) {
+            int32_t acc = 0;
+            for (int j = 0; j < jp; ++j) {
+                const int16_t* x = X + (size_t(j) * P2 + p) * 2;
+                acc += int32_t(x[0]) * w[2 * j] + int32_t(x[1]) * w[2 * j + 1];
+            }
+            out[size_t(co) * P + p] = dequant1(acc, sw[co], sx[p], b ? b[co] : 0.f);
+        }
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__)
+#define OM_Q_SSE2 1
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
+#define OM_Q_AVX2 1
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(_MSC_VER)
+#define OM_Q_AVX512 1
+#endif
+
+#ifdef OM_Q_SSE2
+/// SSE2: R rows x 8 pixels.
+template <int R>
+OM_INLINE void qTileSse2(int jp, const int16_t* wt, int js, const int16_t* X, int P2, int ps, int32_t* acc) {
+    __m128i a[R][2];
+    for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm_setzero_si128();
+    for (int j = 0; j < jp; ++j) {
+        const int16_t* x = X + (size_t(j) * P2 + ps) * 2;
+        const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x));
+        const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + 8));
+        const int16_t* wj = wt + size_t(j) * js * 2;
+        for (int r = 0; r < R; ++r) {
+            int32_t pair;
+            std::memcpy(&pair, wj + 2 * r, 4);
+            const __m128i wv = _mm_set1_epi32(pair);
+            a[r][0] = _mm_add_epi32(a[r][0], _mm_madd_epi16(x0, wv));
+            a[r][1] = _mm_add_epi32(a[r][1], _mm_madd_epi16(x1, wv));
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(acc + r * 8), a[r][0]);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(acc + r * 8 + 4), a[r][1]);
+    }
+}
+#endif
+
+#ifdef OM_Q_AVX2
+/// AVX2: R rows x 16 pixels.
+template <int R, bool Vnni>
+__attribute__((target("avx2,avxvnni"), always_inline)) inline void qTileAvx2(int jp, const int16_t* wt, int js,
+                                                                             const int16_t* X, int P2, int ps,
+                                                                             int32_t* acc) {
+    __m256i a[R][2];
+    for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm256_setzero_si256();
+    for (int j = 0; j < jp; ++j) {
+        const int16_t* x = X + (size_t(j) * P2 + ps) * 2;
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 16));
+        const int16_t* wj = wt + size_t(j) * js * 2;
+        for (int r = 0; r < R; ++r) {
+            int32_t pair;
+            std::memcpy(&pair, wj + 2 * r, 4);
+            const __m256i wv = _mm256_set1_epi32(pair);
+            if constexpr (Vnni) {   // the same exact sums in one instruction
+                a[r][0] = _mm256_dpwssd_avx_epi32(a[r][0], x0, wv);
+                a[r][1] = _mm256_dpwssd_avx_epi32(a[r][1], x1, wv);
+            } else {
+                a[r][0] = _mm256_add_epi32(a[r][0], _mm256_madd_epi16(x0, wv));
+                a[r][1] = _mm256_add_epi32(a[r][1], _mm256_madd_epi16(x1, wv));
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + r * 16), a[r][0]);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + r * 16 + 8), a[r][1]);
+    }
+}
+#endif
+
+#ifdef OM_Q_AVX512
+/// AVX-512 (BW): R rows x 32 pixels.
+template <int R, bool Vnni>
+__attribute__((target("avx512f,avx512bw,avx512vnni"), always_inline)) inline void qTileAvx512(int jp, const int16_t* wt, int js,
+                                                                                   const int16_t* X, int P2, int ps,
+                                                                                   int32_t* acc) {
+    __m512i a[R][2];
+    for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm512_setzero_si512();
+    for (int j = 0; j < jp; ++j) {
+        const int16_t* x = X + (size_t(j) * P2 + ps) * 2;
+        const __m512i x0 = _mm512_loadu_si512(x);
+        const __m512i x1 = _mm512_loadu_si512(x + 32);
+        const int16_t* wj = wt + size_t(j) * js * 2;
+        for (int r = 0; r < R; ++r) {
+            int32_t pair;
+            std::memcpy(&pair, wj + 2 * r, 4);
+            const __m512i wv = _mm512_set1_epi32(pair);
+            if constexpr (Vnni) {
+                a[r][0] = _mm512_dpwssd_epi32(a[r][0], x0, wv);
+                a[r][1] = _mm512_dpwssd_epi32(a[r][1], x1, wv);
+            } else {
+                a[r][0] = _mm512_add_epi32(a[r][0], _mm512_madd_epi16(x0, wv));
+                a[r][1] = _mm512_add_epi32(a[r][1], _mm512_madd_epi16(x1, wv));
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        _mm512_storeu_si512(acc + r * 32, a[r][0]);
+        _mm512_storeu_si512(acc + r * 32 + 16, a[r][1]);
+    }
+}
+#endif
+
+/// Writes an R x N block of sums as floats (scalar: the same as dequant1 per value).
+template <int R, int N>
+OM_INLINE void qStore(const int32_t* acc, int co, int ps, const float* sw, const float* b, const float* sx, int P,
+                      float* out) {
+    for (int r = 0; r < R; ++r) {
+        const float s = sw[co + r], bb = b ? b[co + r] : 0.f;
+        float* o = out + size_t(co + r) * P + ps;
+        for (int i = 0; i < N; ++i) o[i] = dequant1(acc[r * N + i], s, sx[ps + i], bb);
+    }
+}
+
+#ifdef OM_Q_AVX2
+/// AVX-VNNI (vpdpwssd on ymm): CPUID leaf 7, subleaf 1, EAX bit 4 (AVX2 checked before).
+bool haveAvxVnni() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    int q[4];
+    __cpuidex(q, 0, 0);
+    if (q[0] < 7) return false;
+    __cpuidex(q, 7, 1);
+    for (int i = 0; i < 4; ++i) r[i] = unsigned(q[i]);
+#else
+    if (__get_cpuid_max(0, nullptr) < 7) return false;
+    __cpuid_count(7, 1, r[0], r[1], r[2], r[3]);
+#endif
+    return (r[0] & (1u << 4)) != 0;
+}
+#endif
+
+enum class QIsa { Scalar, Sse2, Avx2, AvxVnni, Avx512, Avx512Vnni };
+
+QIsa qIsa() {
+    static const QIsa v = [] {
+        auto off = [](const char* n) {
+            const char* e = std::getenv(n);
+            return e && *e && *e != '0';
+        };
+        if (off("OM_INT8_SCALAR")) return QIsa::Scalar;
+#if defined(OM_Q_AVX512)
+        if (!off("OM_NO_AVX512") && !off("OM_NO_AVX2") && __builtin_cpu_supports("avx512f") &&
+            __builtin_cpu_supports("avx512bw"))
+            return !off("OM_NO_VNNI") && __builtin_cpu_supports("avx512vnni") ? QIsa::Avx512Vnni : QIsa::Avx512;
+#endif
+#if defined(OM_Q_AVX2)
+#if defined(OM_DISPATCH)
+        const bool avx2 = haveAvx2();
+#else
+        const bool avx2 = !off("OM_NO_AVX2") && __builtin_cpu_supports("avx2");
+#endif
+        if (avx2) return !off("OM_NO_VNNI") && haveAvxVnni() ? QIsa::AvxVnni : QIsa::Avx2;
+#endif
+#ifdef OM_Q_SSE2
+        return QIsa::Sse2;
+#else
+        return QIsa::Scalar;
+#endif
+    }();
+    return v;
+}
+
+void quantCols(const float* const* rows, int jn, int p0, int p1, int P2, int16_t* X, float* sx) {
+    int p = p0;
+    const QIsa isa = qIsa();
+#ifdef OM_QUANT_AVX2
+    if (isa != QIsa::Scalar && isa != QIsa::Sse2) p = quantAvx2(rows, jn, p, p1, P2, X, sx);
+#endif
+#ifdef OM_QUANT_SSE2
+    if (isa != QIsa::Scalar) p = quantSse2(rows, jn, p, p1, P2, X, sx);
+#endif
+    (void)isa;
+    quantScalar(rows, jn, p, p1, P2, X, sx);
+}
+
+#ifdef OM_Q_AVX2
+template <bool Vnni>
+__attribute__((target("avx2,avxvnni"), noinline)) int qStripsAvx2(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq,
+                                                          const int16_t* Wp, const float* sw, const float* b,
+                                                          const int16_t* X, int P2, const float* sx, int P, float* out) {
+    const int coFull = co0 + (co1 - co0) / kG * kG;
+    alignas(32) int32_t acc[kG * 16];
+    int ps = p0;
+    for (; ps + 16 <= p1; ps += 16) {
+        for (int cs = co0; cs < coFull; cs += kG) {
+            qTileAvx2<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, X, P2, ps, acc);
+            qStore<kG, 16>(acc, cs, ps, sw, b, sx, P, out);
+        }
+        for (int co = coFull; co < co1; ++co) {
+            qTileAvx2<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, X, P2, ps, acc);
+            qStore<1, 16>(acc, co, ps, sw, b, sx, P, out);
+        }
+    }
+    return ps;
+}
+#endif
+
+#ifdef OM_Q_AVX512
+template <bool Vnni>
+__attribute__((target("avx512f,avx512bw,avx512vnni"), noinline)) int qStripsAvx512(int co0, int co1, int p0, int p1, int jp,
+                                                                        const int16_t* Wq, const int16_t* Wp,
+                                                                        const float* sw, const float* b,
+                                                                        const int16_t* X, int P2, const float* sx,
+                                                                        int P, float* out) {
+    const int coFull = co0 + (co1 - co0) / kG * kG;
+    alignas(64) int32_t acc[kG * 32];
+    int ps = p0;
+    for (; ps + 32 <= p1; ps += 32) {
+        for (int cs = co0; cs < coFull; cs += kG) {
+            qTileAvx512<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, X, P2, ps, acc);
+            qStore<kG, 32>(acc, cs, ps, sw, b, sx, P, out);
+        }
+        for (int co = coFull; co < co1; ++co) {
+            qTileAvx512<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, X, P2, ps, acc);
+            qStore<1, 32>(acc, co, ps, sw, b, sx, P, out);
+        }
+    }
+    return ps;
+}
+#endif
+
+#ifdef OM_Q_SSE2
+int qStripsSse2(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, const int16_t* Wp, const float* sw,
+                const float* b, const int16_t* X, int P2, const float* sx, int P, float* out) {
+    const int coFull = co0 + (co1 - co0) / kG * kG;
+    alignas(16) int32_t acc[kG * 8];
+    int ps = p0;
+    for (; ps + 8 <= p1; ps += 8) {
+        for (int cs = co0; cs < coFull; cs += kG) {
+            qTileSse2<kG>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, X, P2, ps, acc);
+            qStore<kG, 8>(acc, cs, ps, sw, b, sx, P, out);
+        }
+        for (int co = coFull; co < co1; ++co) {
+            qTileSse2<1>(jp, Wq + size_t(co) * jp * 2, 1, X, P2, ps, acc);
+            qStore<1, 8>(acc, co, ps, sw, b, sx, P, out);
+        }
+    }
+    return ps;
+}
+#endif
+
+void qgemmBlock(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, const int16_t* Wp, const float* sw,
+                const float* b, const int16_t* X, int P2, const float* sx, int P, float* out) {
+    int ps = p0;
+    switch (qIsa()) {
+#ifdef OM_Q_AVX512
+        case QIsa::Avx512Vnni: ps = qStripsAvx512<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+        case QIsa::Avx512: ps = qStripsAvx512<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+#endif
+#ifdef OM_Q_AVX2
+        case QIsa::AvxVnni: ps = qStripsAvx2<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+        case QIsa::Avx2: ps = qStripsAvx2<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+#endif
+#ifdef OM_Q_SSE2
+        case QIsa::Sse2: ps = qStripsSse2(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+#endif
+        default: break;
+    }
+    qgemmScalar(co0, co1, ps, p1, jp, Wq, sw, b, X, P2, sx, P, out);
+}
+
+/// gemm with the int8 weights of `c` (Conv::q*). Each task takes a strip of
+/// pixels with all output rows: it quantises the strip's columns into a
+/// buffer of its thread (small enough to stay in cache), then runs the
+/// integer product over it.
+void qgemm(const Conv& c, const std::vector<const float*>& rows, int P, float* out, Pool& pool) {
+    gen::timing::Scope tm("nn: 1x1 / gemm int8");
+    const int jn = static_cast<int>(rows.size()), jp = (jn + 1) / 2, cout = c.cout;
+    int pTask = kPTask;
+    const int want = 3 * pool.threads();
+    while (pTask > 32 && (P + pTask - 1) / pTask < want) pTask /= 2;
+    const int pb = (P + pTask - 1) / pTask;
+    pool.run(pb, [&](int task) {
+        const int p0 = task * pTask, p1 = std::min(P, p0 + pTask), n = p1 - p0;
+        const int n2 = (n + 31) / 32 * 32;
+        thread_local std::vector<int16_t> xbuf;
+        thread_local std::vector<float> sbuf;
+        if (xbuf.size() < size_t(jp) * n2 * 2) xbuf.resize(size_t(jp) * n2 * 2);
+        if (sbuf.size() < size_t(n2)) sbuf.resize(size_t(n2));
+        std::vector<const float*> r(rows.size());
+        for (size_t j = 0; j < rows.size(); ++j) r[j] = rows[j] + p0;
+        quantCols(r.data(), jn, 0, n, n2, xbuf.data(), sbuf.data());
+        qgemmBlock(0, cout, 0, n, jp, c.qw.data(), c.qwp.data(), c.qs.data(), c.b, xbuf.data(), n2, sbuf.data(), P,
+                   out + p0);
+    });
+}
+
 }  // namespace
 
 void Conv::load(const Weights& wt, const std::string& name, int in, int out, int kernel, int strideK) {
@@ -711,6 +1130,25 @@ void Conv::load(const Weights& wt, const std::string& name, int in, int out, int
     w = wt.f(name + ".weight", size_t(out) * in * kernel * kernel);
     b = wt.f(name + ".bias", size_t(out));
     packed = packRows(cout, cin * k * k, w);
+    // int8 weights per output row (scale max |w| / 127), as int16 in pairs of j.
+    const int jn = cin * k * k, jp = (jn + 1) / 2;
+    qw.assign(size_t(cout) * jp * 2, 0);
+    qs.assign(size_t(cout), 0.f);
+    for (int co = 0; co < cout; ++co) {
+        const float* r = w + size_t(co) * jn;
+        float m = 0.f;
+        for (int j = 0; j < jn; ++j) m = std::max(m, std::fabs(r[j]));
+        if (m == 0.f) continue;
+        qs[size_t(co)] = m / 127.f;
+        const float inv = 127.f / m;
+        for (int j = 0; j < jn; ++j) qw[size_t(co) * jp * 2 + size_t(j)] = static_cast<int16_t>(quant1(r[j], inv));
+    }
+    qwp.assign(size_t(cout / kG) * jp * kG * 2, 0);
+    for (int blk = 0; blk < cout / kG; ++blk)
+        for (int j = 0; j < jp; ++j)
+            for (int r = 0; r < kG; ++r)
+                for (int e = 0; e < 2; ++e)
+                    qwp[((size_t(blk) * jp + j) * kG + r) * 2 + e] = qw[size_t(blk * kG + r) * jp * 2 + 2 * size_t(j) + e];
 }
 
 Act Conv::operator()(const Act& x, Pool& pool) const {
@@ -719,7 +1157,10 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
         Act y(cout, x.h, x.w, Act::Uninit{});
         std::vector<const float*> rows(static_cast<size_t>(cin));
         for (int c = 0; c < cin; ++c) rows[size_t(c)] = x.ch(c);
-        gemm(cout, cin, w, packed.data(), b, rows, int(x.plane()), y.v.data(), pool);
+        if (pool.int8())
+            qgemm(*this, rows, int(x.plane()), y.v.data(), pool);
+        else
+            gemm(cout, cin, w, packed.data(), b, rows, int(x.plane()), y.v.data(), pool);
         return y;
     }
     if (stride == k) {   // k x k, stride k, no padding: rearrange, then a 1x1 product
@@ -735,7 +1176,10 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
                 for (int xx = 0; xx < ow; ++xx) d[yy * ow + xx] = s[size_t(yy * k + ky) * x.w + xx * k + kx];
         });
         Act y(cout, oh, ow, Act::Uninit{});
-        gemm(cout, cin * k * k, w, packed.data(), b, rows, P, y.v.data(), pool);
+        if (pool.int8())
+            qgemm(*this, rows, P, y.v.data(), pool);
+        else
+            gemm(cout, cin * k * k, w, packed.data(), b, rows, P, y.v.data(), pool);
         return y;
     }
     // k x k, stride 1, same padding: a product like the 1x1 case over a

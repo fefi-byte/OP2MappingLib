@@ -420,6 +420,7 @@ struct Painter {
             pool.run(live, [&](int) {
                 timing::Mute mute;
                 nn::Pool own(std::max(1, pool.threads() / live));
+                own.setInt8(pool.int8());
                 for (int j; (j = next.fetch_add(1)) < n;) {
                     const int c = todo[size_t(j)], cx = c % cw, cy = c / cw;
                     const Rect r{std::max(0, cx * S - M), std::max(0, cy * S - M), std::min(w, (cx + 1) * S + M),
@@ -530,6 +531,7 @@ struct Painter {
             pool.run(static_cast<int>(todo.size()), [&](int j) {
                 timing::Mute mute;
                 nn::Pool own(std::max(1, pool.threads() / static_cast<int>(todo.size())));
+                own.setInt8(pool.int8());
                 const int c = todo[size_t(j)];
                 Rng r = stream(seed, key + 1 + uint64_t(c));
                 for (int i : per[size_t(c)]) run(list[size_t(i)], r, &own);

@@ -55,6 +55,10 @@ public:
     /// where waking the workers costs more than it saves.
     void setSerial(bool serial) { serial_ = serial; }
     bool serial() const { return serial_; }
+    /// While set, the 1x1 and stride-k convolutions run as int8 products
+    /// (quality fast and sketch); otherwise in float (quality good).
+    void setInt8(bool on) { int8_ = on; }
+    bool int8() const { return int8_; }
 
     /// Makes the pool serial for jobs below `work` units while in scope.
     struct SerialBelow {
@@ -83,6 +87,7 @@ private:
     std::atomic<int> sleepers_{0};
     std::atomic<bool> stop_{false};
     bool serial_ = false;
+    bool int8_ = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -170,6 +175,10 @@ struct Conv {             ///< dense convolution, k x k, stride 1 (same padding)
     /// For the 1x1 and the stride-k case: w with each block of 4 output rows
     /// interleaved, packed once at load (see gemm in net.cpp).
     std::vector<float> packed;
+    /// int8 weights (as int16, rows of jn rounded up to even) with a scale per
+    /// output row, and the same packed in blocks like `packed` (pairs of j).
+    std::vector<int16_t> qw, qwp;
+    std::vector<float> qs;
     void load(const Weights& wt, const std::string& name, int in, int out, int kernel, int strideK = 1);
     Act operator()(const Act& x, Pool& pool) const;
 };

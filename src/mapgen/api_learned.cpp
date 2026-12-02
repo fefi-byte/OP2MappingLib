@@ -4,6 +4,7 @@
 #include "timing.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <thread>
@@ -62,6 +63,10 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
         // Freed network buffers kept for reuse: 256 bytes per map cell, at most 128 MiB.
         om::nn::bigKeep(std::min(size_t(128) << 20, size_t(p.width) * size_t(p.height) * 256));
         om::nn::Pool pool(threads);
+        // int8 products for fast and sketch, float for good; OM_MAPGEN_INT8=0/1 overrides (for comparing).
+        bool int8 = quality != OM_LEARNED_GOOD;
+        if (const char* e = std::getenv("OM_MAPGEN_INT8"); e && *e) int8 = *e != '0';
+        pool.setInt8(int8);
         om::gen::ProgressFn fn;
         if (progress) fn = [&](double f) { return progress(f, user) == 0; };
         om_mapgen_result* r = nullptr;
