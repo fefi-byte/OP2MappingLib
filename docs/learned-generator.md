@@ -86,6 +86,8 @@ Steps (`src/mapgen/learned_sketch.cpp`, `learned_tiles.cpp`, `learned_extra.cpp`
 
 Quality levels: *sketch* stops after step 4 (for a quick preview), *fast*
 paints in 6 rounds, *good* in 24 (fewer odd spots, about 1.5x slower).
+*Sketch* and *fast* run the networks in int8 (see "int8 networks"), *good*
+keeps the float networks.
 
 ## Large maps: painting in chunks
 
@@ -361,6 +363,57 @@ What keeps it so (`src/mapgen/net.cpp`):
   library (which differ in the last bit between platforms);
 - sums over many values (GroupNorm) use eight fixed lanes, then the lanes in
   order.
+
+## int8 networks
+
+Quality *fast* and *sketch* run the networks' matrix products in integers;
+*good* keeps the float networks of the sections above (its maps are the same
+as before). The int8 maps differ from the float ones (other hashes) but are
+just as deterministic: the same on every platform, compiler and thread count.
+
+- Weights: int8 per output row, scale max |w| / 127, made from the float16
+  weights when the network file is loaded (the file itself is unchanged).
+- Inputs: int8 per pixel, scale max |x| / 127 over the pixel's input
+  channels, made on the fly in small strips that stay in cache (no
+  calibration data needed). The k x k input convolution takes one scale for
+  its whole input.
+- The sum of int8 x int8 products is an exact int32, so its order does not
+  matter: scalar code, SSE2, AVX2, AVX-VNNI, AVX-512 BW and AVX-512 VNNI
+  (`pmaddwd` / `vpdpwssd`) give the same integer, and after it every path
+  does the same float steps `(float(sum) * scale_w) * scale_x + bias`.
+- int8 covers all 1x1 and strided convolutions of both networks and the
+  k x k input convolutions. Still float: the sketch part of the tile network
+  (its values may not depend on the block they are computed in), the output
+  projection, GroupNorm, depthwise convolutions and GELU.
+
+The vector path is chosen at run time like the float one (Clang/clang-cl and
+GCC: AVX2 / AVX-VNNI; GCC on Linux also AVX-512; MSVC: SSE2). The timing
+table names it (`vector path: ...; int8: AVX2`). For comparing:
+`OM_MAPGEN_INT8=0` or `1` overrides the choice by quality, `OM_INT8_SCALAR=1`
+forces the scalar int8 code, `OM_NO_VNNI=1` turns the VNNI variants off;
+`OM_NO_AVX2` and `OM_NO_AVX512` act on both paths.
+
+Quality against the float networks (fast, 4 spawns, 12 seeds per size;
+profile figures of the original maps' measuring tool, median over the seeds;
+"distance" = mean distance of the profile figures to the 73 original maps,
+smaller is closer):
+
+| size | distance float / int8 | cliff share | cliff pieces per 10k | unknown pairs |
+|---|---|---|---|---|
+| 128x128 | 0.418 / 0.391 | 6.3 / 6.0 % | 5.8 / 7.3 | 0 / 2 |
+| 256x256 | 0.403 / 0.411 | 7.2 / 6.9 % | 6.2 / 6.3 | 20 / 15 |
+| 512x512 | 0.437 / 0.428 | 7.3 / 7.4 % | 5.0 / 5.2 | 51 / 59 |
+| 1024x512 | 0.441 / 0.454 | 7.6 / 7.6 % | 5.0 / 5.2 | 57 / 80 |
+
+All maps of both kinds: spawns connected, no leaky mountain; building
+share in mountains, on plateaus and in valleys within a few percent of each
+other. The differences are of the size of the seed-to-seed spread.
+
+Speed: on an AVX2 machine path (`OM_NO_AVX512=1`, 256x256, 8 threads) 69 s
+-> 40 s; the sketch network 12.1 -> 6.2 s, the 1x1 products 16.2 -> 6.2 s.
+With AVX-512 (GCC on Linux) the float path was already fast and int8 gains
+little. All these runs shared the machine with other work; only ratios
+count.
 
 ## The network file
 
