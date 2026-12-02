@@ -577,7 +577,8 @@ typedef struct om_mapgen_model om_mapgen_model;
 typedef enum om_learned_quality {
     OM_LEARNED_SKETCH = 0,   /* only the sketch (about a second): om_mapgen_get_sketch; int8 networks */
     OM_LEARNED_FAST   = 1,   /* 6 painting rounds, int8 networks (faster, other maps than float) */
-    OM_LEARNED_GOOD   = 2    /* 24 painting rounds, float networks, fewer odd spots, slower */
+    OM_LEARNED_GOOD   = 2,   /* 24 painting rounds, float networks, fewer odd spots, slower */
+    OM_LEARNED_SKETCH_GOOD = 3 /* only the sketch, with the float networks: the one quality good paints from */
 } om_learned_quality;
 
 /**
@@ -593,7 +594,8 @@ OM_API void OM_CALL om_mapgen_model_free(om_mapgen_model* model);
 /**
  * Generates a map with the learned generator. threads: 0 = automatic (half the
  * cores, at most 8); the map does not depend on it. progress may be NULL. A
- * sketch-only result (OM_LEARNED_SKETCH) has no tiles (width and height 0).
+ * sketch-only result (OM_LEARNED_SKETCH, OM_LEARNED_SKETCH_GOOD) has no tiles
+ * (width and height 0); om_mapgen_paint_learned paints the map from it.
  * The result works with all om_mapgen_* result functions, including the zone
  * statistics. Returns NULL with a message in err on failure or cancel.
  * Same profile, model, settings and seed give the same map.
@@ -602,6 +604,31 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
                                                             const om_mapgen_settings* settings, int quality, int threads,
                                                             om_progress_fn progress, void* user, char* err,
                                                             size_t err_size);
+/**
+ * Paints the map from a sketch-only result of om_mapgen_generate_learned
+ * (OM_LEARNED_SKETCH or OM_LEARNED_SKETCH_GOOD), without drawing the sketch
+ * again: shows the sketch first, then paints the same map that
+ * om_mapgen_generate_learned with the sketch's settings and this quality gives
+ * (bit for bit). quality: OM_LEARNED_FAST (paints from an OM_LEARNED_SKETCH
+ * sketch) or OM_LEARNED_GOOD (from an OM_LEARNED_SKETCH_GOOD sketch); a sketch
+ * drawn with the other networks is drawn again first (see
+ * om_mapgen_sketch_quality). settings may be NULL (the sketch's own are used);
+ * if given, they must equal those the sketch was drawn with, else the call
+ * fails. The sketch result stays valid and can be painted again. threads,
+ * progress, user, err: as om_mapgen_generate_learned. Returns NULL with a
+ * message in err on failure or cancel.
+ */
+OM_API om_mapgen_result* OM_CALL om_mapgen_paint_learned(const om_profile* profile, const om_mapgen_model* model,
+                                                         const om_mapgen_settings* settings,
+                                                         const om_mapgen_result* sketch, int quality, int threads,
+                                                         om_progress_fn progress, void* user, char* err,
+                                                         size_t err_size);
+/**
+ * Which sketch a sketch-only result holds: OM_LEARNED_SKETCH (int8 networks, for
+ * quality fast) or OM_LEARNED_SKETCH_GOOD (float networks, for quality good);
+ * -1 if the result holds no sketch to paint from (painted maps, other generators).
+ */
+OM_API int OM_CALL om_mapgen_sketch_quality(const om_mapgen_result* result);
 /** Size of the result's sketch (half the map size; 0 x 0 for other results). Returns width * height. */
 OM_API int OM_CALL om_mapgen_sketch_size(const om_mapgen_result* result, int32_t* width, int32_t* height);
 /**

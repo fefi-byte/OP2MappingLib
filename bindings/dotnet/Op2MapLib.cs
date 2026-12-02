@@ -870,6 +870,35 @@ namespace Op2MapLib
         {
             if (profile == null) throw new ArgumentNullException(nameof(profile));
             if (model == null) throw new ArgumentNullException(nameof(model));
+            IntPtr r = RunLearned(progress, (cb, err) => Native.om_mapgen_generate_learned(
+                profile.Live, model.Live, Live, (int)quality, threads, cb, IntPtr.Zero, err, (UIntPtr)err.Capacity));
+            try { return new GeneratedMap(r, profile.GroundCount); }
+            finally { Native.om_mapgen_result_free(r); }
+        }
+
+        /// <summary>
+        /// Draws only the sketch of the learned generator and keeps it, so the map can be painted
+        /// from it later (<see cref="LearnedSketch.Paint"/>) without drawing the sketch again:
+        /// show the sketch first, then paint the same map <see cref="GenerateLearned"/> gives.
+        /// </summary>
+        /// <param name="quality">The quality the map will be painted with: Fast (int8 networks, the
+        /// same sketch as <see cref="LearnedQuality.Sketch"/>) or Good (float networks, <see cref="LearnedQuality.SketchGood"/>).</param>
+        /// <exception cref="Op2MapLibException">Bad settings, or cancelled; the message says why.</exception>
+        public LearnedSketch SketchLearned(BlendProfile profile, LearnedModel model, LearnedQuality quality = LearnedQuality.Fast,
+                                           int threads = 0, Func<double, bool> progress = null)
+        {
+            if (profile == null) throw new ArgumentNullException(nameof(profile));
+            if (model == null) throw new ArgumentNullException(nameof(model));
+            int q = quality == LearnedQuality.Good || quality == LearnedQuality.SketchGood
+                ? (int)LearnedQuality.SketchGood : (int)LearnedQuality.Sketch;
+            IntPtr r = RunLearned(progress, (cb, err) => Native.om_mapgen_generate_learned(
+                profile.Live, model.Live, Live, q, threads, cb, IntPtr.Zero, err, (UIntPtr)err.Capacity));
+            return new LearnedSketch(r, profile.GroundCount);
+        }
+
+        // Runs a learned generator call with a progress callback; returns the result handle.
+        internal static IntPtr RunLearned(Func<double, bool> progress, Func<Native.ProgressFn, StringBuilder, IntPtr> call)
+        {
             Exception failure = null;
             Native.ProgressFn cb = (fraction, user) =>
             {
@@ -878,8 +907,7 @@ namespace Op2MapLib
                 catch (Exception e) { failure = e; return 1; }   // stop the native call, rethrow below
             };
             var err = new StringBuilder(512);
-            IntPtr r = Native.om_mapgen_generate_learned(profile.Live, model.Live, Live, (int)quality, threads, cb, IntPtr.Zero,
-                                                         err, (UIntPtr)err.Capacity);
+            IntPtr r = call(cb, err);
             GC.KeepAlive(cb);
             if (failure != null)
             {
@@ -887,9 +915,10 @@ namespace Op2MapLib
                 throw failure;
             }
             if (r == IntPtr.Zero) throw new Op2MapLibException("Could not generate the map: " + err);
-            try { return new GeneratedMap(r, profile.GroundCount); }
-            finally { Native.om_mapgen_result_free(r); }
+            return r;
         }
+
+        internal IntPtr LiveHandle => Live;
 
         private IntPtr Live
         {
@@ -927,6 +956,68 @@ namespace Op2MapLib
         Fast = 1,
         /// <summary>24 painting rounds, fewer odd spots, about 1.5x slower.</summary>
         Good = 2,
+        /// <summary>Only the sketch, with the float networks quality Good paints from.</summary>
+        SketchGood = 3,
+    }
+
+    /// <summary>
+    /// A finished sketch of the learned generator (<see cref="MapGenSettings.SketchLearned"/>):
+    /// paints the map from it (om_mapgen_paint_learned), as often as wanted.
+    /// </summary>
+    public sealed class LearnedSketch : IDisposable
+    {
+        private IntPtr _handle;
+
+        internal LearnedSketch(IntPtr handle, int groundCount)
+        {
+            _handle = handle;
+            Sketch = new GeneratedMap(handle, groundCount);
+            Quality = (LearnedQuality)Native.om_mapgen_sketch_quality(handle);
+        }
+
+        /// <summary>The sketch as a map without tiles (SketchWidth, SketchWalls, SketchGrounds, ...).</summary>
+        public GeneratedMap Sketch { get; }
+
+        /// <summary>Sketch (int8 networks, for Fast) or SketchGood (float networks, for Good).</summary>
+        public LearnedQuality Quality { get; }
+
+        /// <summary>
+        /// Paints the map from this sketch: the same map <see cref="MapGenSettings.GenerateLearned"/>
+        /// gives with the sketch's settings. A sketch drawn for the other quality is drawn again first.
+        /// </summary>
+        /// <param name="quality">Fast or Good; null = the one the sketch was drawn for.</param>
+        /// <param name="settings">null = the sketch's own; settings given must be the same, else the call throws.</param>
+        /// <exception cref="Op2MapLibException">Other settings, bad quality, or cancelled.</exception>
+        public GeneratedMap Paint(BlendProfile profile, LearnedModel model, LearnedQuality? quality = null, int threads = 0,
+                                  Func<double, bool> progress = null, MapGenSettings settings = null)
+        {
+            if (profile == null) throw new ArgumentNullException(nameof(profile));
+            if (model == null) throw new ArgumentNullException(nameof(model));
+            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(LearnedSketch));
+            LearnedQuality q = quality ?? (Quality == LearnedQuality.SketchGood ? LearnedQuality.Good : LearnedQuality.Fast);
+            IntPtr s = settings != null ? settings.LiveHandle : IntPtr.Zero;
+            IntPtr r = MapGenSettings.RunLearned(progress, (cb, err) => Native.om_mapgen_paint_learned(
+                profile.Live, model.Live, s, _handle, (int)q, threads, cb, IntPtr.Zero, err, (UIntPtr)err.Capacity));
+            try { return new GeneratedMap(r, profile.GroundCount); }
+            finally { Native.om_mapgen_result_free(r); }
+        }
+
+        /// <summary>Frees the native sketch. Calling Dispose more than once is harmless.</summary>
+        public void Dispose()
+        {
+            if (_handle != IntPtr.Zero)
+            {
+                Native.om_mapgen_result_free(_handle);
+                _handle = IntPtr.Zero;
+            }
+            GC.SuppressFinalize(this);
+        }
+
+        /// <summary>Frees the native sketch if <see cref="Dispose"/> was not called.</summary>
+        ~LearnedSketch()
+        {
+            if (_handle != IntPtr.Zero) Native.om_mapgen_result_free(_handle);
+        }
     }
 
     /// <summary>
@@ -1271,6 +1362,11 @@ namespace Op2MapLib
         [DllImport(Lib, CallingConvention = CC)]
         internal static extern IntPtr om_mapgen_generate_learned(IntPtr profile, IntPtr model, IntPtr settings, int quality, int threads,
                                                                 ProgressFn progress, IntPtr user, StringBuilder err, UIntPtr errSize);
+        [DllImport(Lib, CallingConvention = CC)]
+        internal static extern IntPtr om_mapgen_paint_learned(IntPtr profile, IntPtr model, IntPtr settings, IntPtr sketch, int quality,
+                                                             int threads, ProgressFn progress, IntPtr user, StringBuilder err,
+                                                             UIntPtr errSize);
+        [DllImport(Lib, CallingConvention = CC)] internal static extern int om_mapgen_sketch_quality(IntPtr r);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int om_mapgen_sketch_size(IntPtr r, out int width, out int height);
         [DllImport(Lib, CallingConvention = CC)]
         internal static extern int om_mapgen_get_sketch(IntPtr r, [Out] byte[] walls, [Out] byte[] grounds, int max);

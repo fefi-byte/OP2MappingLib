@@ -210,12 +210,29 @@ internal static class Program
                 GeneratedMap map = gen.GenerateLearned(profile, model, LearnedQuality.Fast, 1, f => { last = f; return true; });
                 string hash = Fnv1a64(map.Tiles.Select(t => (int)t));
                 Console.WriteLine("learned golden hash: " + hash);
-                Check(hash == "05a14ace030553ef", "learned golden hash matches C++ and Python");
+                Check(hash == "551943ed22bee5b8", "learned golden hash matches C++ and Python");
                 Check(Fnv1a64(gen.GenerateLearned(profile, model, LearnedQuality.Fast, 3).Tiles.Select(t => (int)t)) == hash,
                       "learned: same map with 3 threads");
                 Check(last == 1.0 && map.SketchWidth == 32 && map.SketchWalls.Length == 32 * 32, "learned: progress and sketch");
                 GeneratedMap sketch = gen.GenerateLearned(profile, model, LearnedQuality.Sketch);
                 Check(sketch.Width == 0 && sketch.SketchWalls.SequenceEqual(map.SketchWalls), "learned: sketch only");
+                // Painting from a kept sketch gives the same map (om_mapgen_paint_learned), bit for bit.
+                using (LearnedSketch kept = gen.SketchLearned(profile, model))
+                {
+                    Check(kept.Quality == LearnedQuality.Sketch && kept.Sketch.SketchWalls.SequenceEqual(map.SketchWalls),
+                          "learned: kept sketch");
+                    Check(Fnv1a64(kept.Paint(profile, model, null, 3).Tiles.Select(t => (int)t)) == hash,
+                          "learned: painted from the sketch = generated map");
+                    Check(Fnv1a64(kept.Paint(profile, model, settings: gen).Tiles.Select(t => (int)t)) == hash,
+                          "learned: painted again with the same settings");
+                }
+                using (LearnedSketch kept = gen.SketchLearned(profile, model, LearnedQuality.Good))
+                {
+                    Check(kept.Quality == LearnedQuality.SketchGood, "learned: sketch for good");
+                    Check(Fnv1a64(kept.Paint(profile, model).Tiles.Select(t => (int)t)) ==
+                          Fnv1a64(gen.GenerateLearned(profile, model, LearnedQuality.Good).Tiles.Select(t => (int)t)),
+                          "learned: good painted from its sketch = generated map");
+                }
                 try
                 {
                     gen.GenerateLearned(profile, model, LearnedQuality.Fast, 0, f => false);

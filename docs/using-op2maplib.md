@@ -335,7 +335,10 @@ a ground and a terrain (flat .. rugged) for each end. Details in
 [learned-generator.md](learned-generator.md).
 
 In C: `om_mapgen_model_load`, `om_mapgen_generate_learned`, `om_mapgen_get_sketch`;
-in .NET: `LearnedModel.LoadDefault()`, `MapGenSettings.GenerateLearned`. A
+in .NET: `LearnedModel.LoadDefault()`, `MapGenSettings.GenerateLearned`. To show
+the sketch first and paint the same map from it without drawing it again:
+`om_mapgen_paint_learned` (Python `MapGenerator.sketch_learned()` and
+`LearnedSketch.paint()`, .NET `MapGenSettings.SketchLearned` and `LearnedSketch.Paint`). A
 128×128 map takes 6–10 s. Details in [learned-generator.md](learned-generator.md).
 
 **Writing the result into a map:**

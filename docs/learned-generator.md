@@ -267,6 +267,44 @@ gen = MapGenerator("learned", width=256, height=256, seed=7,
                    gradient_terrain_start=0.05, gradient_terrain_end=0.95)
 ```
 
+### Sketch first, then the map
+
+A program that shows the sketch at once and paints the map afterwards keeps
+the sketch and paints from it, instead of calling `om_mapgen_generate_learned`
+twice (the second call would draw the sketch again: at 1024x512 about 15-20 s,
+7-15 % of the whole run). `om_mapgen_paint_learned` paints the same map as
+`om_mapgen_generate_learned` with the sketch's settings and that quality, bit
+for bit (tested against the golden maps, both qualities, on all build paths).
+
+Quality fast paints from the int8 sketch (`OM_LEARNED_SKETCH`), quality good
+from the float sketch (`OM_LEARNED_SKETCH_GOOD`, about 1.5x the int8 sketch time). A
+sketch of the other kind is drawn again before painting, so the map stays the
+same; `om_mapgen_sketch_quality` says which one a result holds. The settings
+may be passed as NULL (the sketch keeps its own); settings passed must equal
+the sketch's, else the call fails. The sketch result stays valid and can be
+painted more than once (another quality, after a cancel).
+
+```c
+om_mapgen_result* sk = om_mapgen_generate_learned(profile, model, s, OM_LEARNED_SKETCH, 0, NULL, NULL, err, sizeof err);
+/* show om_mapgen_get_sketch(sk, ...) */
+om_mapgen_result* r = om_mapgen_paint_learned(profile, model, NULL, sk, OM_LEARNED_FAST, 0, progress, user, err, sizeof err);
+om_mapgen_result_free(sk);
+```
+
+```python
+with gen.sketch_learned(profile, model, LearnedQuality.FAST) as ks:   # GOOD: the float sketch
+    show(ks.sketch.sketch_walls, ks.sketch.sketch_grounds)
+    result = ks.paint(profile, model, progress=lambda f: True)
+```
+
+```csharp
+using (LearnedSketch ks = gen.SketchLearned(profile, model, LearnedQuality.Fast))
+{
+    Show(ks.Sketch.SketchWalls, ks.Sketch.SketchGrounds);
+    GeneratedMap map = ks.Paint(profile, model);
+}
+```
+
 The result has the zone statistics of `om_mapgen_stat` (`build`,
 `build_mountain`, `build_plateau`, `build_valley`, `build_gorge`,
 `gorges_passable`, ...), and the sketch at half resolution

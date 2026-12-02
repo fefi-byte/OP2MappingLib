@@ -203,6 +203,20 @@ def main() -> int:
     check(len(fm.volcanoes) >= 1, f"learned: volcanoes placed ({len(fm.volcanoes)})")
     sk = gen.generate_learned(profile, model, LearnedQuality.SKETCH)
     check(sk.width == 0 and sk.sketch_walls == m.sketch_walls, "sketch only, same sketch")
+    # Painting from a kept sketch gives the same maps (om_mapgen_paint_learned), bit for bit.
+    with gen.sketch_learned(profile, model) as ks:
+        check(ks.quality == LearnedQuality.SKETCH and ks.sketch.sketch_walls == m.sketch_walls, "kept sketch = sketch")
+        check(fnv1a64(ks.paint(profile, model, threads=3).tiles) == vec["fnv1a64"], "painted from the sketch = golden map")
+        check(fnv1a64(ks.paint(profile, model, settings=gen).tiles) == vec["fnv1a64"], "painted again, same settings")
+        try:
+            ks.paint(profile, model, settings=MapGenerator(vec["template"], seed=vec["seed"] + 1, **vec["settings"]))
+            check(False, "other settings than the sketch's are refused")
+        except Op2MapLibError:
+            pass
+    good = json.loads((REPO / "tests" / "vectors" / "mapgen_learned_good.json").read_text(encoding="utf-8"))
+    with gen.sketch_learned(profile, model, LearnedQuality.GOOD) as ks:
+        check(ks.quality == LearnedQuality.SKETCH_GOOD, "sketch for quality good")
+        check(fnv1a64(ks.paint(profile, model).tiles) == good["fnv1a64"], "good painted from its sketch = golden map")
     try:
         gen.generate_learned(profile, model, progress=lambda f: False)
         check(False, "cancel stops the generator")

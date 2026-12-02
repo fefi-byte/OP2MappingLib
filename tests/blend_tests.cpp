@@ -792,6 +792,79 @@ int main(int argc, char** argv) {
             CHECK(sketches[0] != sketches[2]);
             CHECK(sketches[0] == "39bcea16741d2289");
         }
+        // Painting from a finished sketch (om_mapgen_paint_learned) gives the same
+        // map as om_mapgen_generate_learned, bit for bit (the golden hashes above);
+        // the sketch keeps working, a sketch of the other networks is drawn again.
+        {
+            auto tileHash = [&](om_mapgen_result* r) {
+                const int w = om_mapgen_width(r), h = om_mapgen_height(r);
+                std::vector<uint16_t> t(size_t(w) * size_t(h));
+                om_mapgen_get_tiles(r, t.data(), w * h);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx",
+                              static_cast<unsigned long long>(hashGrid(std::vector<int>(t.begin(), t.end()))));
+                return std::string(hx);
+            };
+            auto paint = [&](om_mapgen_settings* st, om_mapgen_result* sk, int quality, int threads) {
+                om_mapgen_result* r = om_mapgen_paint_learned(p, m, st, sk, quality, threads, nullptr, nullptr, err,
+                                                              sizeof err);
+                CHECK(r != nullptr);
+                std::string hx = r ? tileHash(r) : std::string("failed: ") + err;
+                om_mapgen_result_free(r);
+                return hx;
+            };
+            om_mapgen_result* fastSketch =
+                m ? om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH, 1, nullptr, nullptr, err, sizeof err) : nullptr;
+            om_mapgen_result* goodSketch = m ? om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH_GOOD, 3, nullptr,
+                                                                          nullptr, err, sizeof err)
+                                             : nullptr;
+            CHECK(fastSketch != nullptr && goodSketch != nullptr);
+            if (fastSketch && goodSketch) {
+                CHECK(om_mapgen_sketch_quality(fastSketch) == OM_LEARNED_SKETCH);
+                CHECK(om_mapgen_sketch_quality(goodSketch) == OM_LEARNED_SKETCH_GOOD);
+                CHECK(om_mapgen_width(goodSketch) == 0 && om_mapgen_sketch_size(goodSketch, nullptr, nullptr) == 32 * 32);
+                const std::string fast1 = paint(s, fastSketch, OM_LEARNED_FAST, 3);
+                const std::string fast2 = paint(nullptr, fastSketch, OM_LEARNED_FAST, 1);   // again, own settings
+                const std::string good1 = paint(s, goodSketch, OM_LEARNED_GOOD, 1);
+                const std::string good2 = paint(s, fastSketch, OM_LEARNED_GOOD, 3);       // int8 sketch: drawn again
+                std::printf("  painted from the sketch: fast %s, good %s\n", fast1.c_str(), good1.c_str());
+                CHECK(fast1 == "551943ed22bee5b8" && fast2 == fast1);
+                CHECK(good1 == "5ba405b182c82c26" && good2 == good1);
+                // Other settings than the sketch's are refused; a painted map holds no sketch.
+                om_mapgen_set_seed(s, 4);
+                CHECK(om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_FAST, 1, nullptr, nullptr, err,
+                                              sizeof err) == nullptr && err[0] != '\0');
+                om_mapgen_set_seed(s, 3);
+                CHECK(om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_SKETCH, 1, nullptr, nullptr, err,
+                                              sizeof err) == nullptr);
+                om_mapgen_result* painted =
+                    om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_FAST, 1, nullptr, nullptr, err, sizeof err);
+                CHECK(painted != nullptr && om_mapgen_sketch_quality(painted) == -1);
+                CHECK(om_mapgen_paint_learned(p, m, s, painted, OM_LEARNED_FAST, 1, nullptr, nullptr, err, sizeof err) ==
+                      nullptr);
+                om_mapgen_result_free(painted);
+                CHECK(om_mapgen_paint_learned(p, m, s, nullptr, OM_LEARNED_FAST, 1, nullptr, nullptr, err, sizeof err) ==
+                      nullptr);
+                auto stopNow = [](double, void*) -> int { return 1; };
+                CHECK(om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_FAST, 1, stopNow, nullptr, err,
+                                              sizeof err) == nullptr);
+                CHECK(std::string(err) == "cancelled");
+            }
+            om_mapgen_result_free(fastSketch);
+            om_mapgen_result_free(goodSketch);
+            // The template with all additions (volcano sites, lava, height plan in the sketch), 128 x 128.
+            om_mapgen_settings* f = om_mapgen_settings_create("learned");
+            om_mapgen_set(f, "width", 128);
+            om_mapgen_set(f, "height", 128);
+            om_mapgen_set(f, "spawns", 2);
+            om_mapgen_set_seed(f, 3);
+            om_mapgen_result* fs =
+                m ? om_mapgen_generate_learned(p, m, f, OM_LEARNED_SKETCH, 8, nullptr, nullptr, err, sizeof err) : nullptr;
+            CHECK(fs != nullptr);
+            if (fs) CHECK(paint(f, fs, OM_LEARNED_FAST, 2) == "d376393138b198b6");
+            om_mapgen_result_free(fs);
+            om_mapgen_settings_free(f);
+        }
         // Cancel from the progress callback.
         auto stop = [](double, void*) -> int { return 1; };
         CHECK(om_mapgen_generate_learned(p, m, s, OM_LEARNED_FAST, 0, stop, nullptr, err, sizeof err) == nullptr);

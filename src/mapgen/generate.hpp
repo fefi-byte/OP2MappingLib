@@ -4,9 +4,13 @@
 #include "mapgen.hpp"
 #include "mountains.hpp"
 
+#include <memory>
+
 namespace om { class Profile; }
 
 namespace om::gen {
+
+struct LearnedSketch;   // learned.hpp
 
 /// Where a feature actually ended up (Python: GeneratedMap.feature_spots).
 struct FeatureSpot {
@@ -30,6 +34,9 @@ struct Result {
     std::vector<FeatureSpot> featureSpots;
     MountainReport zones;                      ///< mountains only: walls and building ground per zone
     Grid<int32_t> sketchWall, sketchGround;    ///< learned generator: its sketch (half resolution)
+    /// Learned generator, sketch-only results: the whole sketch with the settings
+    /// and networks it was drawn with, so a map can be painted from it later.
+    std::shared_ptr<const LearnedSketch> learnedSketch;
 };
 
 /// Generates a map (same profile, params and seed = same map). Throws

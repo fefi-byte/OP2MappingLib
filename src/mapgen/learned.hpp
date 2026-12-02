@@ -77,6 +77,16 @@ struct Sketch {
     std::vector<Site> volcanoes;
 };
 
+/// A finished sketch as a sketch-only result keeps it (om_mapgen_paint_learned).
+struct LearnedSketch {
+    Sketch sketch;
+    Params params;     ///< the settings it was drawn with
+    bool int8 = true;  ///< drawn with the int8 networks (quality sketch / fast) or float (good)
+};
+
+/// Same settings in every field (the learned generator's sketch and map depend on them).
+bool sameParams(const Params& a, const Params& b);
+
 /// Draws the sketch (Python: skizze). Width and height must be multiples of 8.
 Sketch drawSketch(const LearnedModel& m, const Params& p, nn::Pool& pool, const ProgressFn& progress);
 

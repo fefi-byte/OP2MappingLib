@@ -240,6 +240,9 @@ def _load():
         "om_mapgen_model_free": (None, [P]),
         "om_mapgen_generate_learned": (P, [P, P, P, ctypes.c_int, ctypes.c_int, _PROGRESS, P,
                                            ctypes.c_char_p, ctypes.c_size_t]),
+        "om_mapgen_paint_learned": (P, [P, P, P, P, ctypes.c_int, ctypes.c_int, _PROGRESS, P,
+                                        ctypes.c_char_p, ctypes.c_size_t]),
+        "om_mapgen_sketch_quality": (ctypes.c_int, [P]),
         "om_mapgen_sketch_size": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)]),
         "om_mapgen_get_sketch": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
                                                 ctypes.c_int32]),
@@ -871,38 +874,111 @@ class MapGenerator:
                          progress=None) -> "GeneratedMap":
         """Generates the map with the learned generator (om_mapgen_generate_learned).
 
-        quality: LearnedQuality.SKETCH (only the sketch, no tiles), FAST or GOOD.
-        threads: 0 = automatic; the map does not depend on it. progress: called
-        with the painted fraction 0..1; return False to cancel. Width and height
-        must be multiples of 8.
+        quality: LearnedQuality.SKETCH / SKETCH_GOOD (only the sketch, no tiles),
+        FAST or GOOD. threads: 0 = automatic; the map does not depend on it.
+        progress: called with the painted fraction 0..1; return False to cancel.
+        Width and height must be multiples of 8. To show the sketch first and
+        paint it afterwards without drawing it twice, use sketch_learned().
 
         Raises:
             Op2MapLibError: bad settings, or cancelled; the message says why.
         """
-        err = ctypes.create_string_buffer(512)
-        failure = []
-
-        def report(fraction, _user):
-            if progress is None:
-                return 0
-            try:
-                return 1 if progress(fraction) is False else 0
-            except BaseException as e:   # stop the native call, raise afterwards
-                failure.append(e)
-                return 1
-        cb = _PROGRESS(report)
-        h = _lib.om_mapgen_generate_learned(profile._h, model._h, self._h, int(quality), int(threads), cb,
-                                            None, err, len(err))
-        if failure:
-            if h:
-                _lib.om_mapgen_result_free(h)
-            raise failure[0]
-        if not h:
-            raise Op2MapLibError(f"could not generate map: {err.value.decode(errors='replace')}")
+        h = _run_learned(progress, lambda cb, err: _lib.om_mapgen_generate_learned(
+            profile._h, model._h, self._h, int(quality), int(threads), cb, None, err, len(err)))
         try:
             return GeneratedMap._from_handle(h, profile.ground_count)
         finally:
             _lib.om_mapgen_result_free(h)
+
+    def sketch_learned(self, profile: Profile, model: "LearnedModel", quality: int = 1, threads: int = 0,
+                       progress=None) -> "LearnedSketch":
+        """Draws only the sketch of the learned generator and keeps it for painting.
+
+        quality: the quality the map will be painted with, LearnedQuality.FAST
+        (int8 networks, the same as SKETCH) or GOOD (float networks, SKETCH_GOOD).
+        LearnedSketch.paint() then paints the same map as generate_learned() with
+        these settings, without drawing the sketch again. Close the sketch (or use
+        it in a with block) to free it early.
+        """
+        q = LearnedQuality.SKETCH_GOOD if quality in (LearnedQuality.GOOD, LearnedQuality.SKETCH_GOOD) \
+            else LearnedQuality.SKETCH
+        h = _run_learned(progress, lambda cb, err: _lib.om_mapgen_generate_learned(
+            profile._h, model._h, self._h, q, int(threads), cb, None, err, len(err)))
+        return LearnedSketch(h, profile.ground_count)
+
+
+def _run_learned(progress, call):
+    """Runs a learned generator call with a progress callback; returns the result handle."""
+    err = ctypes.create_string_buffer(512)
+    failure = []
+
+    def report(fraction, _user):
+        if progress is None:
+            return 0
+        try:
+            return 1 if progress(fraction) is False else 0
+        except BaseException as e:   # stop the native call, raise afterwards
+            failure.append(e)
+            return 1
+    cb = _PROGRESS(report)
+    h = call(cb, err)
+    if failure:
+        if h:
+            _lib.om_mapgen_result_free(h)
+        raise failure[0]
+    if not h:
+        raise Op2MapLibError(f"could not generate map: {err.value.decode(errors='replace')}")
+    return h
+
+
+class LearnedSketch:
+    """A finished sketch of the learned generator (MapGenerator.sketch_learned()).
+
+    sketch is a GeneratedMap without tiles (sketch_walls, sketch_grounds, ...);
+    quality is LearnedQuality.SKETCH (for FAST) or SKETCH_GOOD (for GOOD).
+    paint() paints the map from it (om_mapgen_paint_learned), as often as wanted.
+    """
+
+    def __init__(self, handle, ground_count: int):
+        self._h = handle
+        self.sketch = GeneratedMap._from_handle(handle, ground_count)
+        self.quality = _lib.om_mapgen_sketch_quality(handle)
+
+    def paint(self, profile: Profile, model: "LearnedModel", quality: int | None = None, threads: int = 0,
+              progress=None, settings: "MapGenerator | None" = None) -> "GeneratedMap":
+        """Paints the map from this sketch: the same map as generate_learned() gives.
+
+        quality: LearnedQuality.FAST or GOOD; None = the one the sketch was drawn
+        for. A sketch drawn for the other quality is drawn again first.
+        settings: None = the sketch's own; a MapGenerator given must have the
+        same settings, else Op2MapLibError.
+        """
+        if not self._h:
+            raise Op2MapLibError("the sketch is closed")
+        if quality is None:
+            quality = LearnedQuality.GOOD if self.quality == LearnedQuality.SKETCH_GOOD else LearnedQuality.FAST
+        h = _run_learned(progress, lambda cb, err: _lib.om_mapgen_paint_learned(
+            profile._h, model._h, settings._h if settings is not None else None, self._h, int(quality),
+            int(threads), cb, None, err, len(err)))
+        try:
+            return GeneratedMap._from_handle(h, profile.ground_count)
+        finally:
+            _lib.om_mapgen_result_free(h)
+
+    def close(self) -> None:
+        """Frees the native sketch. Safe to call more than once."""
+        if getattr(self, "_h", None):
+            _lib.om_mapgen_result_free(self._h)
+            self._h = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
 
 
 class LearnedQuality:
@@ -910,6 +986,7 @@ class LearnedQuality:
     SKETCH = 0   # only the sketch, about a second
     FAST = 1     # 6 painting rounds
     GOOD = 2     # 24 painting rounds, about 1.5x slower
+    SKETCH_GOOD = 3   # only the sketch, with the float networks quality GOOD paints from
 
 
 class LearnedModel:
