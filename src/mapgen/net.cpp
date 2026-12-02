@@ -141,13 +141,40 @@ void bigRelease() noexcept {
 // ---------------------------------------------------------------------------
 // Deterministic math
 
-double detExp(double x) {
-    if (x < -745.0) return 0.0;
-    if (x > 709.0) return HUGE_VAL;
+namespace {
+/// detExp for x in [-708, 709] without library calls: floor by truncation
+/// (|t| < 1100) and 2^k built from its bits (k >= -1021, so 2^k is a normal
+/// number and p * 2^k one exact product, as std::ldexp gives it). The same
+/// float steps as before, so the same bits; std::floor and std::ldexp were
+/// calls into the C runtime (slow on Windows). Branch-free, so a loop over
+/// it vectorises.
+inline double expCore(double x) {
     const double ln2hi = 6.93147180369123816490e-01, ln2lo = 1.90821492927058770002e-10;
-    const double k = std::floor(x * 1.44269504088896338700 + 0.5);
+    const double t = x * 1.44269504088896338700 + 0.5;
+    const int ti = static_cast<int>(t);                          // truncation
+    const int ki = ti - (static_cast<double>(ti) > t ? 1 : 0);   // floor(t)
+    const double k = static_cast<double>(ki);
     const double r = (x - k * ln2hi) - k * ln2lo;   // |r| <= 0.35
     // Taylor series up to r^13 / 13!: the rest is below 1e-17 for |r| <= 0.35.
+    double p = 1.0 / 6227020800.0;
+    static const double c[13] = {1.0 / 479001600.0, 1.0 / 39916800.0, 1.0 / 3628800.0, 1.0 / 362880.0, 1.0 / 40320.0,
+                                 1.0 / 5040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0};
+    for (double ci : c) p = p * r + ci;
+    const uint64_t bits = static_cast<uint64_t>(static_cast<int64_t>(ki) + 1023) << 52;
+    double scale;
+    std::memcpy(&scale, &bits, sizeof scale);
+    return p * scale;
+}
+}  // namespace
+
+double detExp(double x) {
+    if (x >= -708.0 && x <= 709.0) return expCore(x);
+    if (x < -745.0) return 0.0;
+    if (x > 709.0) return HUGE_VAL;
+    // -745 <= x < -708 (and NaN): the result may be subnormal; ldexp rounds it once.
+    const double ln2hi = 6.93147180369123816490e-01, ln2lo = 1.90821492927058770002e-10;
+    const double k = std::floor(x * 1.44269504088896338700 + 0.5);
+    const double r = (x - k * ln2hi) - k * ln2lo;
     double p = 1.0 / 6227020800.0;
     static const double c[13] = {1.0 / 479001600.0, 1.0 / 39916800.0, 1.0 / 3628800.0, 1.0 / 362880.0, 1.0 / 40320.0,
                                  1.0 / 5040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0};
@@ -158,7 +185,17 @@ double detExp(double x) {
 double detLog(double x) {
     if (!(x > 0)) return -HUGE_VAL;
     int e = 0;
-    double m = std::frexp(x, &e);   // x = m * 2^e, m in [0.5, 1)
+    double m;   // x = m * 2^e, m in [0.5, 1); as std::frexp, which is a call into the C runtime
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    const int be = static_cast<int>(bits >> 52 & 0x7ff);
+    if (be != 0 && be != 0x7ff) {   // normal number: exponent and mantissa from the bits, exact
+        e = be - 1022;
+        bits = (bits & ~(uint64_t(0x7ff) << 52)) | (uint64_t(1022) << 52);
+        std::memcpy(&m, &bits, sizeof m);
+    } else {
+        m = std::frexp(x, &e);
+    }
     if (m < 0.70710678118654752440) {
         m *= 2.0;
         --e;
@@ -1410,6 +1447,25 @@ void geluRow(float* s, size_t n) {
 #endif
 
 }  // namespace
+
+namespace {
+/// detExp over a block of at most 64 values in place (vectorised; values
+/// outside [-708, 709], and NaN, go through detExp one by one afterwards).
+OM_HOT_FN(void, expBlock, (double* v, int n), (v, n)) {
+    double x[64];
+    for (int i = 0; i < n; ++i) x[i] = v[i];
+    for (int i = 0; i < n; ++i) {
+        const double xi = x[i];
+        v[i] = expCore(xi < -708.0 ? -708.0 : (xi > 709.0 ? 709.0 : xi));
+    }
+    for (int i = 0; i < n; ++i)
+        if (!(x[i] >= -708.0 && x[i] <= 709.0)) v[i] = detExp(x[i]);
+}
+}  // namespace
+
+void detExpRow(double* v, int n) {
+    for (int i = 0; i < n; i += 64) expBlock(v + i, std::min(64, n - i));
+}
 
 void gelu(Act& x, Pool& pool) {
     gen::timing::Scope tm("nn: gelu");

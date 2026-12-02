@@ -387,7 +387,11 @@ What keeps it so (`src/mapgen/net.cpp`):
 - k x k convolutions run as one matrix product over shifted rows of the
   padded input, with the terms in the same (channel, ky, kx) order;
 - `exp`, `log` and `erf` are computed by the library, not taken from the C
-  library (which differ in the last bit between platforms);
+  library (which differ in the last bit between platforms). They do not call
+  the C library either: `floor`, `ldexp` and `frexp` are done on the bits of
+  the number (the same results; the calls were slow on Windows, where the
+  softmax of the tile network took twice as long as on Linux). The softmax
+  takes its `exp` over whole rows, vectorised (`detExpRow`);
 - sums over many values (GroupNorm) use eight fixed lanes, then the lanes in
   order.
 
@@ -450,6 +454,17 @@ Speed: on an AVX2 machine path (`OM_NO_AVX512=1`, 256x256, 8 threads) 69 s
 With AVX-512 (GCC on Linux) the float path was already fast and int8 gains
 little. All these runs shared the machine with other work; only ratios
 count.
+
+Without VNNI (AVX2 only, e.g. AMD Zen 2/3, Intel before Alder Lake) int8
+gains less than the products alone suggest: `vpmaddwd` + `vpaddd` do 16
+multiply-adds in two instructions, the float path (`vmulps` + `vaddps`, no
+FMA) 8 in two, and on cores with a single integer multiply pipe that ties.
+The fused Sep block (`nn: 1x1, gelu, 1x1`) then also quantises its inputs
+and keeps GELU in float. On n5 with the AVX2 path forced (1 thread, 128x128)
+the Sep products went 10.6 s -> 6.5 s, the block 12.7 s -> 9.3 s; the
+softmax of the tile network (`net: softmax + weights`, double precision,
+the same for float and int8) was 3.1 s before its `exp` lost the C library
+calls, 1.7 s after (Windows DLL under Wine: 7.2 s -> 1.1 s).
 
 ## The network file
 

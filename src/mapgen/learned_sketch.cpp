@@ -103,8 +103,10 @@ int label8(const Mask& m, Grid<int32_t>& labels) {
 void softmax(const float* logits, int n, double temperature, double* out) {
     double mx = -std::numeric_limits<double>::infinity();
     for (int i = 0; i < n; ++i) mx = std::max(mx, double(logits[i]) / temperature);
+    for (int i = 0; i < n; ++i) out[i] = double(logits[i]) / temperature - mx;
+    nn::detExpRow(out, n);
     double s = 0;
-    for (int i = 0; i < n; ++i) s += out[i] = nn::detExp(double(logits[i]) / temperature - mx);
+    for (int i = 0; i < n; ++i) s += out[i];
     for (int i = 0; i < n; ++i) out[i] /= s;
 }
 

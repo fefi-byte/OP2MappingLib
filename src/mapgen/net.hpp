@@ -31,10 +31,12 @@
 namespace om::nn {
 
 // ---------------------------------------------------------------------------
-// Deterministic math (plain + and *, no library calls besides sqrt and ldexp,
-// which are exact).
+// Deterministic math (plain + and *, no library calls besides sqrt; ldexp and
+// frexp, which are exact, only at the ends of the range).
 
 double detExp(double x);
+/// v[i] = detExp(v[i]) for i < n: the same bits, vectorised (softmax).
+void detExpRow(double* v, int n);
 double detLog(double x);    ///< natural log, x > 0
 float detErf(float x);
 
