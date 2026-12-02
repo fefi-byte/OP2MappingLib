@@ -404,7 +404,9 @@ just as deterministic: the same on every platform, compiler and thread count.
   (`pmaddwd` / `vpdpwssd`) give the same integer, and after it every path
   does the same float steps `(float(sum) * scale_w) * scale_x + bias`.
 - int8 covers all 1x1 and strided convolutions of both networks and the
-  k x k input convolutions. Still float: the sketch part of the tile network
+  k x k input convolutions, including the two 1x1 products inside the fused
+  Sep block (1x1 -> GELU -> 1x1 per strip of pixels; each pixel is
+  quantised on its own, so the strip size does not change a value). Still float: the sketch part of the tile network
   (its values may not depend on the block they are computed in), the output
   projection, GroupNorm, depthwise convolutions and GELU.
 
