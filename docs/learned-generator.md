@@ -86,6 +86,10 @@ Steps (`src/mapgen/learned_sketch.cpp`, `learned_tiles.cpp`, `learned_extra.cpp`
 
 Quality levels: *sketch* stops after step 4 (for a quick preview), *fast*
 paints in 6 rounds, *good* in 24 (fewer odd spots, about 1.5x slower).
+A repaired spot (patch, close gaps) sees a rim of 6 cells around it in
+*fast* and 10 in *good*: the smaller rim saves about 16 % of the work at no
+measurable loss of quality (oml#15: 256x256, seeds 1-6, profile distance to
+the originals 0.385 against 0.382, unknown pairs within the noise).
 *Sketch* and *fast* run the networks in int8 (see "int8 networks"), *good*
 keeps the float networks.
 
@@ -379,7 +383,7 @@ be overridden through the environment, for measuring only (unset = the
 built-in values; the map stays independent of threads and platform, only the
 values change): `OM_Q_FILL` network rounds of the first fill (fast 6, good
 24), `OM_Q_RIM` its window rim (20), `OM_Q_OVERLAP` the fill chunk overlap
-(24), `OM_Q_SPOT` / `OM_Q_SPOT_RIM` rounds and rim of a repaired spot (4 / 10),
+(24), `OM_Q_SPOT` / `OM_Q_SPOT_RIM` rounds and rim of a repaired spot (4 / fast 6, good 10),
 `OM_Q_PATCH` / `OM_Q_GAPS` at most this many patch / close-gaps passes (6 and
 8 / 4), `OM_Q_SCRAP` rounds when scraps are painted over (5), `OM_Q_SKETCH`
 the sketch network rounds (16), `OM_Q_CALM` the rounds of the calm-biomes

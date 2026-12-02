@@ -92,8 +92,9 @@ struct Painter {
     /// poorly (small network layers, serial sampling), so more chunks side by
     /// side scale better; 32-bit keeps 4 for its address space.
     int fillLive = sizeof(void*) >= 8 ? 8 : 4;
-    /// Network rounds and window rim of a repaired spot (patch, close gaps).
-    int spotRounds = tuneKnob("OM_Q_SPOT", 4), spotRim = tuneKnob("OM_Q_SPOT_RIM", 10);
+    /// Network rounds and window rim of a repaired spot (patch, close gaps);
+    /// paintMap sets the rim by quality (fast 6, good 10).
+    int spotRounds = tuneKnob("OM_Q_SPOT", 4), spotRim = 10;
     uint64_t pieceKey = 0;    ///< counts the chunked calls, for their random streams
     // Lava rock (mapgen_netz_fels.Felsmaler): the plan per tile, the vocabulary's
     // rock/lava/seam tiles, the base patterns, and pair tables without a direct
@@ -1330,6 +1331,9 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     const int w = painter.w, h = painter.h;
     chunkSizes(w, h, painter.spotChunk, painter.fillChunk, painter.fillOverlap);
     painter.fillOverlap = tuneKnob("OM_Q_OVERLAP", painter.fillOverlap);
+    // A repaired spot sees this many cells around it. Fast uses 6 (oml#15: about
+    // 16 % less work, no measurable loss of quality), good keeps 10.
+    painter.spotRim = tuneKnob("OM_Q_SPOT_RIM", quality >= 2 ? 10 : 6);
     if (const char* e = std::getenv("OM_MAPGEN_LIVE")) painter.fillLive = std::max(1, std::atoi(e));   // measuring only
     Grid<int32_t> g(w, h, painter.open);
     stage.emplace("paint: fill");

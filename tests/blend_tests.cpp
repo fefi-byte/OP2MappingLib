@@ -653,7 +653,7 @@ int main(int argc, char** argv) {
             om_mapgen_result_free(r);
         }
         CHECK(hashes[0] == hashes[1]);
-        CHECK(hashes[0] == "88c9ee0c5abb0894");
+        CHECK(hashes[0] == "551943ed22bee5b8");
         // Quality good keeps the float network (fast and sketch use int8
         // products; tests/vectors/mapgen_learned_good.json), any thread count.
         {
@@ -704,7 +704,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(full[0] == full[1]);
-            CHECK(full[0] == "47a0c18775ac8738");
+            CHECK(full[0] == "d376393138b198b6");
             // A gradient: flat sand in the north, rugged in the south.
             om_mapgen_set(f, "gradient", 1);
             om_mapgen_set(f, "gradient_ground_start", 2);
@@ -757,7 +757,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(chunks[0] == chunks[1] && chunks[0] == chunks[2]);
-            CHECK(chunks[0] == "744e812f1ba501cd");
+            CHECK(chunks[0] == "d98d55889cdcb1b7");
             om_mapgen_settings_free(f);
         }
         // Sketch only: no tiles, a sketch with walls. Golden sketch
