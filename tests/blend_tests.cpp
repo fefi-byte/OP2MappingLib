@@ -653,7 +653,28 @@ int main(int argc, char** argv) {
             om_mapgen_result_free(r);
         }
         CHECK(hashes[0] == hashes[1]);
-        CHECK(hashes[0] == "05a14ace030553ef");
+        CHECK(hashes[0] == "88c9ee0c5abb0894");
+        // Quality good keeps the float network (fast and sketch use int8
+        // products; tests/vectors/mapgen_learned_good.json), any thread count.
+        {
+            std::string good[2];
+            for (int i = 0; i < 2 && m; ++i) {
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_GOOD, i == 0 ? 1 : 3, nullptr,
+                                                                 nullptr, err, sizeof err);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                std::vector<uint16_t> t(64 * 64);
+                om_mapgen_get_tiles(r, t.data(), 64 * 64);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx",
+                              static_cast<unsigned long long>(hashGrid(std::vector<int>(t.begin(), t.end()))));
+                good[i] = hx;
+                if (i == 0) std::printf("  good (float network): hash %s\n", hx);
+                om_mapgen_result_free(r);
+            }
+            CHECK(good[0] == good[1]);
+            CHECK(good[0] == "5ba405b182c82c26");
+        }
         // The template with all additions (tests/vectors/mapgen_learned_full.json), 128 x 128.
         {
             om_mapgen_settings* f = om_mapgen_settings_create("learned");
@@ -683,7 +704,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(full[0] == full[1]);
-            CHECK(full[0] == "394c43ade7da8a3d");
+            CHECK(full[0] == "47a0c18775ac8738");
             // A gradient: flat sand in the north, rugged in the south.
             om_mapgen_set(f, "gradient", 1);
             om_mapgen_set(f, "gradient_ground_start", 2);
@@ -736,7 +757,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(chunks[0] == chunks[1] && chunks[0] == chunks[2]);
-            CHECK(chunks[0] == "56126f4e0d546fc9");
+            CHECK(chunks[0] == "8a1852ed2b84c97b");
             om_mapgen_settings_free(f);
         }
         // Sketch only: no tiles, a sketch with walls.

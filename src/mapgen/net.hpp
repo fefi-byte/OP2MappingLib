@@ -179,6 +179,10 @@ struct Conv {             ///< dense convolution, k x k, stride 1 (same padding)
     /// output row, and the same packed in blocks like `packed` (pairs of j).
     std::vector<int16_t> qw, qwp;
     std::vector<float> qs;
+    /// k x k (stride 1) only: may run as int8 (one scale for the whole input).
+    /// Off for the tile network's sketch part, whose values must not depend
+    /// on the block it is computed in.
+    bool int8 = true;
     void load(const Weights& wt, const std::string& name, int in, int out, int kernel, int strideK = 1);
     Act operator()(const Act& x, Pool& pool) const;
 };

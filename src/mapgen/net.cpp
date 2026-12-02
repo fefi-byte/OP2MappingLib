@@ -819,13 +819,13 @@ inline float dequant1(int32_t acc, float sw, float sx, float b) { return (static
 
 /// Scalar rows [co0, co1) x pixels [p0, p1).
 void qgemmScalar(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, const float* sw, const float* b,
-                 const int16_t* X, int P2, const float* sx, int P, float* out) {
+                 const int16_t* const* xr, const float* sx, int P, float* out) {
     for (int co = co0; co < co1; ++co) {
         const int16_t* w = Wq + size_t(co) * jp * 2;
         for (int p = p0; p < p1; ++p) {
             int32_t acc = 0;
             for (int j = 0; j < jp; ++j) {
-                const int16_t* x = X + (size_t(j) * P2 + p) * 2;
+                const int16_t* x = xr[j] + size_t(p) * 2;
                 acc += int32_t(x[0]) * w[2 * j] + int32_t(x[1]) * w[2 * j + 1];
             }
             out[size_t(co) * P + p] = dequant1(acc, sw[co], sx[p], b ? b[co] : 0.f);
@@ -846,11 +846,11 @@ void qgemmScalar(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, co
 #ifdef OM_Q_SSE2
 /// SSE2: R rows x 8 pixels.
 template <int R>
-OM_INLINE void qTileSse2(int jp, const int16_t* wt, int js, const int16_t* X, int P2, int ps, int32_t* acc) {
+OM_INLINE void qTileSse2(int jp, const int16_t* wt, int js, const int16_t* const* xr, int ps, int32_t* acc) {
     __m128i a[R][2];
     for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm_setzero_si128();
     for (int j = 0; j < jp; ++j) {
-        const int16_t* x = X + (size_t(j) * P2 + ps) * 2;
+        const int16_t* x = xr[j] + size_t(ps) * 2;
         const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x));
         const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + 8));
         const int16_t* wj = wt + size_t(j) * js * 2;
@@ -873,12 +873,12 @@ OM_INLINE void qTileSse2(int jp, const int16_t* wt, int js, const int16_t* X, in
 /// AVX2: R rows x 16 pixels.
 template <int R, bool Vnni>
 __attribute__((target("avx2,avxvnni"), always_inline)) inline void qTileAvx2(int jp, const int16_t* wt, int js,
-                                                                             const int16_t* X, int P2, int ps,
+                                                                             const int16_t* const* xr, int ps,
                                                                              int32_t* acc) {
     __m256i a[R][2];
     for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm256_setzero_si256();
     for (int j = 0; j < jp; ++j) {
-        const int16_t* x = X + (size_t(j) * P2 + ps) * 2;
+        const int16_t* x = xr[j] + size_t(ps) * 2;
         const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
         const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 16));
         const int16_t* wj = wt + size_t(j) * js * 2;
@@ -906,12 +906,12 @@ __attribute__((target("avx2,avxvnni"), always_inline)) inline void qTileAvx2(int
 /// AVX-512 (BW): R rows x 32 pixels.
 template <int R, bool Vnni>
 __attribute__((target("avx512f,avx512bw,avx512vnni"), always_inline)) inline void qTileAvx512(int jp, const int16_t* wt, int js,
-                                                                                   const int16_t* X, int P2, int ps,
+                                                                                   const int16_t* const* xr, int ps,
                                                                                    int32_t* acc) {
     __m512i a[R][2];
     for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm512_setzero_si512();
     for (int j = 0; j < jp; ++j) {
-        const int16_t* x = X + (size_t(j) * P2 + ps) * 2;
+        const int16_t* x = xr[j] + size_t(ps) * 2;
         const __m512i x0 = _mm512_loadu_si512(x);
         const __m512i x1 = _mm512_loadu_si512(x + 32);
         const int16_t* wj = wt + size_t(j) * js * 2;
@@ -1012,17 +1012,17 @@ void quantCols(const float* const* rows, int jn, int p0, int p1, int P2, int16_t
 template <bool Vnni>
 __attribute__((target("avx2,avxvnni"), noinline)) int qStripsAvx2(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq,
                                                           const int16_t* Wp, const float* sw, const float* b,
-                                                          const int16_t* X, int P2, const float* sx, int P, float* out) {
+                                                          const int16_t* const* xr, const float* sx, int P, float* out) {
     const int coFull = co0 + (co1 - co0) / kG * kG;
     alignas(32) int32_t acc[kG * 16];
     int ps = p0;
     for (; ps + 16 <= p1; ps += 16) {
         for (int cs = co0; cs < coFull; cs += kG) {
-            qTileAvx2<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, X, P2, ps, acc);
+            qTileAvx2<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, xr, ps, acc);
             qStore<kG, 16>(acc, cs, ps, sw, b, sx, P, out);
         }
         for (int co = coFull; co < co1; ++co) {
-            qTileAvx2<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, X, P2, ps, acc);
+            qTileAvx2<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, xr, ps, acc);
             qStore<1, 16>(acc, co, ps, sw, b, sx, P, out);
         }
     }
@@ -1035,18 +1035,18 @@ template <bool Vnni>
 __attribute__((target("avx512f,avx512bw,avx512vnni"), noinline)) int qStripsAvx512(int co0, int co1, int p0, int p1, int jp,
                                                                         const int16_t* Wq, const int16_t* Wp,
                                                                         const float* sw, const float* b,
-                                                                        const int16_t* X, int P2, const float* sx,
+                                                                        const int16_t* const* xr, const float* sx,
                                                                         int P, float* out) {
     const int coFull = co0 + (co1 - co0) / kG * kG;
     alignas(64) int32_t acc[kG * 32];
     int ps = p0;
     for (; ps + 32 <= p1; ps += 32) {
         for (int cs = co0; cs < coFull; cs += kG) {
-            qTileAvx512<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, X, P2, ps, acc);
+            qTileAvx512<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, xr, ps, acc);
             qStore<kG, 32>(acc, cs, ps, sw, b, sx, P, out);
         }
         for (int co = coFull; co < co1; ++co) {
-            qTileAvx512<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, X, P2, ps, acc);
+            qTileAvx512<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, xr, ps, acc);
             qStore<1, 32>(acc, co, ps, sw, b, sx, P, out);
         }
     }
@@ -1056,17 +1056,17 @@ __attribute__((target("avx512f,avx512bw,avx512vnni"), noinline)) int qStripsAvx5
 
 #ifdef OM_Q_SSE2
 int qStripsSse2(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, const int16_t* Wp, const float* sw,
-                const float* b, const int16_t* X, int P2, const float* sx, int P, float* out) {
+                const float* b, const int16_t* const* xr, const float* sx, int P, float* out) {
     const int coFull = co0 + (co1 - co0) / kG * kG;
     alignas(16) int32_t acc[kG * 8];
     int ps = p0;
     for (; ps + 8 <= p1; ps += 8) {
         for (int cs = co0; cs < coFull; cs += kG) {
-            qTileSse2<kG>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, X, P2, ps, acc);
+            qTileSse2<kG>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, xr, ps, acc);
             qStore<kG, 8>(acc, cs, ps, sw, b, sx, P, out);
         }
         for (int co = coFull; co < co1; ++co) {
-            qTileSse2<1>(jp, Wq + size_t(co) * jp * 2, 1, X, P2, ps, acc);
+            qTileSse2<1>(jp, Wq + size_t(co) * jp * 2, 1, xr, ps, acc);
             qStore<1, 8>(acc, co, ps, sw, b, sx, P, out);
         }
     }
@@ -1075,23 +1075,23 @@ int qStripsSse2(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, con
 #endif
 
 void qgemmBlock(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, const int16_t* Wp, const float* sw,
-                const float* b, const int16_t* X, int P2, const float* sx, int P, float* out) {
+                const float* b, const int16_t* const* xr, const float* sx, int P, float* out) {
     int ps = p0;
     switch (qIsa()) {
 #ifdef OM_Q_AVX512
-        case QIsa::Avx512Vnni: ps = qStripsAvx512<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
-        case QIsa::Avx512: ps = qStripsAvx512<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+        case QIsa::Avx512Vnni: ps = qStripsAvx512<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
+        case QIsa::Avx512: ps = qStripsAvx512<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
 #endif
 #ifdef OM_Q_AVX2
-        case QIsa::AvxVnni: ps = qStripsAvx2<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
-        case QIsa::Avx2: ps = qStripsAvx2<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+        case QIsa::AvxVnni: ps = qStripsAvx2<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
+        case QIsa::Avx2: ps = qStripsAvx2<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
 #endif
 #ifdef OM_Q_SSE2
-        case QIsa::Sse2: ps = qStripsSse2(co0, co1, ps, p1, jp, Wq, Wp, sw, b, X, P2, sx, P, out); break;
+        case QIsa::Sse2: ps = qStripsSse2(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
 #endif
         default: break;
     }
-    qgemmScalar(co0, co1, ps, p1, jp, Wq, sw, b, X, P2, sx, P, out);
+    qgemmScalar(co0, co1, ps, p1, jp, Wq, sw, b, xr, sx, P, out);
 }
 
 /// gemm with the int8 weights of `c` (Conv::q*). Each task takes a strip of
@@ -1115,8 +1115,64 @@ void qgemm(const Conv& c, const std::vector<const float*>& rows, int P, float* o
         std::vector<const float*> r(rows.size());
         for (size_t j = 0; j < rows.size(); ++j) r[j] = rows[j] + p0;
         quantCols(r.data(), jn, 0, n, n2, xbuf.data(), sbuf.data());
-        qgemmBlock(0, cout, 0, n, jp, c.qw.data(), c.qwp.data(), c.qs.data(), c.b, xbuf.data(), n2, sbuf.data(), P,
-                   out + p0);
+        std::vector<const int16_t*> xr(static_cast<size_t>(jp));
+        for (int j = 0; j < jp; ++j) xr[size_t(j)] = xbuf.data() + size_t(j) * n2 * 2;
+        qgemmBlock(0, cout, 0, n, jp, c.qw.data(), c.qwp.data(), c.qs.data(), c.b, xr.data(), sbuf.data(), P, out + p0);
+    });
+}
+
+/// k x k, stride 1, same padding, as int8 (Conv::operator()): one scale for the
+/// whole input (max |x| / 127), the input quantised once into zero-padded
+/// planes of channel pairs; the product runs on the padded width like the
+/// float path, over rows (channel pair, ky, kx) shifted in the padded plane.
+/// The weights were stored in that order at load.
+void qconvK(const Conv& c, const Act& x, float* wide, Pool& pool) {
+    gen::timing::Scope tm("nn: conv k x k int8");
+    const int k = c.k, pad = k / 2, H = x.h, Wd = x.w, pw = Wd + 2 * pad, ph = H + 2 * pad, cp = x.c / 2;
+    const size_t plane = size_t(ph) * pw;
+    std::vector<float> chMax(static_cast<size_t>(x.c));
+    pool.run(x.c, [&](int ch) {
+        const float* s = x.ch(ch);
+        float m = 0.f;
+        for (size_t i = 0; i < x.plane(); ++i) {
+            const float a = std::fabs(s[i]);
+            m = a > m ? a : m;
+        }
+        chMax[size_t(ch)] = m;
+    });
+    float m = 0.f;
+    for (float v : chMax) m = v > m ? v : m;
+    const float sx = m > 0.f ? m / 127.f : 0.f, inv = m > 0.f ? 127.f / m : 0.f;
+    // The shifted rows of the last plane read a little past it.
+    std::vector<int16_t, BigAllocator<int16_t>> X(size_t(cp) * plane * 2 + size_t(2 * pad + 64) * 2);
+    pool.run(cp, [&](int q) {
+        int16_t* d = X.data() + size_t(q) * plane * 2;
+        std::memset(d, 0, sizeof(int16_t) * plane * 2);
+        const float* s0 = x.ch(2 * q);
+        const float* s1 = x.ch(2 * q + 1);
+        for (int y = 0; y < H; ++y) {
+            int16_t* row = d + (size_t(y + pad) * pw + pad) * 2;
+            for (int xx = 0; xx < Wd; ++xx) {
+                row[2 * xx] = static_cast<int16_t>(quant1(s0[size_t(y) * Wd + xx], inv));
+                row[2 * xx + 1] = static_cast<int16_t>(quant1(s1[size_t(y) * Wd + xx], inv));
+            }
+        }
+    });
+    std::memset(X.data() + size_t(cp) * plane * 2, 0, sizeof(int16_t) * size_t(2 * pad + 64) * 2);
+    const int jp = cp * k * k, P = H * pw;
+    std::vector<const int16_t*> xr(static_cast<size_t>(jp));
+    for (int q = 0; q < cp; ++q)
+        for (int ky = 0; ky < k; ++ky)
+            for (int kx = 0; kx < k; ++kx)
+                xr[(size_t(q) * k + ky) * k + kx] = X.data() + (size_t(q) * plane + size_t(ky) * pw + kx) * 2;
+    std::vector<float> sxs(static_cast<size_t>(P), sx);
+    int pTask = kPTask;
+    const int want = 3 * pool.threads();
+    while (pTask > 32 && (P + pTask - 1) / pTask < want) pTask /= 2;
+    const int pb = (P + pTask - 1) / pTask;
+    pool.run(pb, [&](int task) {
+        const int p0 = task * pTask, p1 = std::min(P, p0 + pTask);
+        qgemmBlock(0, c.cout, p0, p1, jp, c.qw.data(), c.qwp.data(), c.qs.data(), c.b, xr.data(), sxs.data(), P, wide);
     });
 }
 
@@ -1141,7 +1197,14 @@ void Conv::load(const Weights& wt, const std::string& name, int in, int out, int
         if (m == 0.f) continue;
         qs[size_t(co)] = m / 127.f;
         const float inv = 127.f / m;
-        for (int j = 0; j < jn; ++j) qw[size_t(co) * jp * 2 + size_t(j)] = static_cast<int16_t>(quant1(r[j], inv));
+        if (k > 1 && stride == 1) {   // pairs of channels: j' = ((c / 2) * k + ky) * k + kx, then c % 2
+            for (int ch = 0; ch < cin; ++ch)
+                for (int t = 0; t < k * k; ++t)
+                    qw[size_t(co) * jp * 2 + (size_t(ch / 2) * k * k + t) * 2 + size_t(ch % 2)] =
+                        static_cast<int16_t>(quant1(r[size_t(ch) * k * k + t], inv));
+        } else {
+            for (int j = 0; j < jn; ++j) qw[size_t(co) * jp * 2 + size_t(j)] = static_cast<int16_t>(quant1(r[j], inv));
+        }
     }
     qwp.assign(size_t(cout / kG) * jp * kG * 2, 0);
     for (int blk = 0; blk < cout / kG; ++blk)
@@ -1189,6 +1252,16 @@ Act Conv::operator()(const Act& x, Pool& pool) const {
     // (c, ky, kx) order, as before.
     gen::timing::Scope tm("nn: conv k x k");
     const int pad = k / 2, H = x.h, Wd = x.w, pw = Wd + 2 * pad, ph = H + 2 * pad;
+    if (pool.int8() && int8 && cin % 2 == 0) {
+        Floats wide(size_t(cout) * H * pw);
+        qconvK(*this, x, wide.data(), pool);
+        Act y(cout, H, Wd, Act::Uninit{});
+        pool.run(cout, [&](int co) {
+            for (int yy = 0; yy < H; ++yy)
+                std::memcpy(y.ch(co) + size_t(yy) * Wd, wide.data() + (size_t(co) * H + yy) * pw, sizeof(float) * size_t(Wd));
+        });
+        return y;
+    }
     Floats xp = padded(x, pad, pool);
     xp.resize(xp.size() + size_t(2 * pad) + 16, 0.f);   // the shifted rows of the last plane read a little past it
     const int P = H * pw;
@@ -1469,6 +1542,7 @@ void TileNet::load(const Weights& wt) {
     pos.load(wt, p + "pos", 4, width, 1);
     ein.load(wt, p + "ein", width, width, 3);
     sk0.load(wt, p + "sk.0", width, width, 5);
+    sk0.int8 = false;
     sk2.load(wt, p + "sk.2", width, width, 1);
     body.load(wt, p, width, 3, 3, 2, 3);
 }
