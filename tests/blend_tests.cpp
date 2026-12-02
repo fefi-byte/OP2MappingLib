@@ -760,17 +760,38 @@ int main(int argc, char** argv) {
             CHECK(chunks[0] == "8a1852ed2b84c97b");
             om_mapgen_settings_free(f);
         }
-        // Sketch only: no tiles, a sketch with walls.
-        om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH, 0, nullptr, nullptr, err, sizeof err);
-        CHECK(r != nullptr && om_mapgen_width(r) == 0);
-        if (r) {
-            std::vector<uint8_t> walls(32 * 32), grounds(32 * 32);
-            CHECK(om_mapgen_get_sketch(r, walls.data(), grounds.data(), 32 * 32) == 32 * 32);
-            int any = 0;
-            for (uint8_t w : walls) any += w > 0 && w <= 8;
-            CHECK(any > 0);
+        // Sketch only: no tiles, a sketch with walls. Golden sketch
+        // (tests/vectors/mapgen_learned_sketch.json): hash over wall + 16 * ground
+        // per sketch cell, the same for any thread count; another seed gives another sketch.
+        {
+            std::string sketches[3];
+            for (int i = 0; i < 3 && m; ++i) {
+                om_mapgen_set_seed(s, i == 2 ? 9 : 3);
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH, i == 0 ? 1 : 3, nullptr,
+                                                                 nullptr, err, sizeof err);
+                CHECK(r != nullptr && om_mapgen_width(r) == 0);
+                if (!r) continue;
+                std::vector<uint8_t> walls(32 * 32), grounds(32 * 32);
+                CHECK(om_mapgen_get_sketch(r, walls.data(), grounds.data(), 32 * 32) == 32 * 32);
+                int any = 0;
+                std::vector<int> cells;
+                for (size_t c = 0; c < walls.size(); ++c) {
+                    any += walls[c] > 0 && walls[c] <= 8;
+                    CHECK(walls[c] <= 8 && grounds[c] <= 4);
+                    cells.push_back(walls[c] + 16 * grounds[c]);
+                }
+                CHECK(any > 0);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(hashGrid(cells)));
+                sketches[i] = hx;
+                om_mapgen_result_free(r);
+            }
+            om_mapgen_set_seed(s, 3);
+            std::printf("  sketch: seed 3 hash %s, seed 9 hash %s\n", sketches[0].c_str(), sketches[2].c_str());
+            CHECK(sketches[0] == sketches[1]);
+            CHECK(sketches[0] != sketches[2]);
+            CHECK(sketches[0] == "39bcea16741d2289");
         }
-        om_mapgen_result_free(r);
         // Cancel from the progress callback.
         auto stop = [](double, void*) -> int { return 1; };
         CHECK(om_mapgen_generate_learned(p, m, s, OM_LEARNED_FAST, 0, stop, nullptr, err, sizeof err) == nullptr);

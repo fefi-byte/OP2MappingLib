@@ -358,11 +358,16 @@ tests) times one map through the C API:
 
     OM_MAPGEN_TIMES=1 build/bin/bench_learned profiles/op2.json 1024 512 1 8
 
+It prints the tile hash as the tests compute it; at quality 0 (sketch only, no
+tiles) it hashes the sketch instead (`sketch hash`, one value wall + 16 *
+ground per sketch cell).
+
 ## Same map everywhere
 
 The map depends only on profile, model, settings and seed — not on the
 platform, compiler or thread count (`tests/vectors/mapgen_learned.json`,
-`mapgen_learned_full.json`, `mapgen_learned_chunks.json`; the chunks above
+`mapgen_learned_full.json`, `mapgen_learned_chunks.json`, the sketch alone in
+`mapgen_learned_sketch.json`; the chunks above
 follow the map size only). The additions in `learned_extra.cpp` are plain
 scalar code in one fixed order, with the library's own `exp` and `log`.
 What keeps it so (`src/mapgen/net.cpp`):

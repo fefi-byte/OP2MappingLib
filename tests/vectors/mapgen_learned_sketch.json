@@ -1,0 +1,24 @@
+{
+  "description": "Learned map generator golden sketch: template 'learned', 64x64 (sketch 32x32), seed 3, 2 spawns, quality 0 (sketch only, no tiles), additions all 0 as in mapgen_learned.json, any thread count. Hash the sketch row by row, one value wall + 16 * ground per cell (om_mapgen_get_sketch), with FNV-1a 64 over each value's 4 little-endian bytes. Seed 9 must give another hash.",
+  "profile": "profiles/op2.json",
+  "model": "profiles/op2-net.bin",
+  "template": "learned",
+  "settings": {
+    "width": 64,
+    "height": 64,
+    "spawns": 2,
+    "biome_calm": 0,
+    "coherence": 0,
+    "calm_terrain": 0,
+    "lava_rock": 0,
+    "volcanoes_small": 0,
+    "volcanoes_medium": 0,
+    "volcanoes_large": 0,
+    "craters": 0,
+    "cracks": 0,
+    "debris": 0
+  },
+  "seed": 3,
+  "quality": 0,
+  "fnv1a64": "39bcea16741d2289"
+}
