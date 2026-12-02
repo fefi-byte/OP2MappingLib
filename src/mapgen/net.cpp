@@ -1681,6 +1681,10 @@ std::string vectorPath() {
 #elif defined(__aarch64__) || defined(_M_ARM64)
     s += ", arm64";
 #endif
+    // The int8 products (quality fast and sketch) choose their own path.
+    static const char* const qNames[] = {"scalar", "SSE2", "AVX2", "AVX-VNNI", "AVX-512", "AVX-512 VNNI"};
+    s += "; int8: ";
+    s += qNames[static_cast<int>(qIsa())];
     return s;
 }
 

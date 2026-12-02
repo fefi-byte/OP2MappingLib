@@ -575,9 +575,9 @@ typedef struct om_mapgen_model om_mapgen_model;
 
 /** Quality levels of om_mapgen_generate_learned. */
 typedef enum om_learned_quality {
-    OM_LEARNED_SKETCH = 0,   /* only the sketch (about a second): om_mapgen_get_sketch */
-    OM_LEARNED_FAST   = 1,   /* 6 painting rounds */
-    OM_LEARNED_GOOD   = 2    /* 24 painting rounds, fewer odd spots, about 1.5x slower */
+    OM_LEARNED_SKETCH = 0,   /* only the sketch (about a second): om_mapgen_get_sketch; int8 networks */
+    OM_LEARNED_FAST   = 1,   /* 6 painting rounds, int8 networks (faster, other maps than float) */
+    OM_LEARNED_GOOD   = 2    /* 24 painting rounds, float networks, fewer odd spots, slower */
 } om_learned_quality;
 
 /**
