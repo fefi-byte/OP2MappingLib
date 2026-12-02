@@ -79,7 +79,7 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
                 r = new om_mapgen_result{om::gen::paintMap(profile->profile, *model->model, p, sk, quality, pool, fn)};
             }
         }
-        om::gen::timing::report("learned generator");
+        om::gen::timing::report("learned generator", "vector path: " + om::nn::vectorPath());
         return r;
     } catch (const om::gen::Cancelled&) {
         om::setError(err, err_size, "cancelled");
