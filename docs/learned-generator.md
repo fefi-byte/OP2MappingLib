@@ -324,6 +324,24 @@ by other work during these runs, so only the ratios count. The stages
 terraces` and `finish: specks / objects, rocks / ...` show in the timing
 table; no spot of 1024x512 had to run alone.
 
+The sketch network did not get faster with more threads on Windows
+(1024x512: about 34 s for the sketch with 8 and with 16 threads on an
+8-core PC). Two causes, both fixed with the same maps:
+
+- the cache of freed large buffers (`bigAlloc`/`bigKeep`) existed on Linux
+  only. On Windows the C runtime hands blocks of a megabyte and more straight
+  to the system and back, so every layer faulted in and zeroed its planes
+  again (up to 64 MB each); page faults hardly scale with threads. The
+  cache now works on every platform;
+- each `Sep` block made about ten passes over planes far larger than the
+  caches (copy, three for GroupNorm, padding, depthwise, two products, GELU,
+  residual). GroupNorm now writes straight into the padded copy, and
+  1x1 -> GELU -> 1x1 -> residual runs per strip of pixels with the
+  2c-channel middle in the thread's cache.
+
+x64 DLL under 64-bit Wine, 8 threads, loaded machine: sketch network
+46.5 s -> 19.4 s, sketch 57.7 s -> 29.0 s (same hash 9da9d3bf460a81f7).
+
 ### Measuring
 
 With the environment variable `OM_MAPGEN_TIMES=1`, `om_mapgen_generate_learned`
