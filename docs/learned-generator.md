@@ -417,6 +417,13 @@ table names it (`vector path: ...; int8: AVX2`). For comparing:
 forces the scalar int8 code, `OM_NO_VNNI=1` turns the VNNI variants off;
 `OM_NO_AVX2` and `OM_NO_AVX512` act on both paths.
 
+Each kernel variant is compiled for exactly its own instruction set: the
+variants without VNNI carry `target("avx2")` or `target("avx512f,avx512bw")`
+only. With VNNI enabled the compiler may fuse `vpmaddwd` + `vpaddd` into
+`vpdpwssd` by itself, which made the plain AVX2 path crash with an illegal
+instruction (0xc000001d) on CPUs without AVX-VNNI (AMD before Zen 5, Intel
+before Alder Lake).
+
 Quality against the float networks (fast, 4 spawns, 12 seeds per size;
 profile figures of the original maps' measuring tool, median over the seeds;
 "distance" = mean distance of the profile figures to the 73 original maps,

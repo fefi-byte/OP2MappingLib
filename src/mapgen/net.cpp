@@ -876,69 +876,72 @@ OM_INLINE void qTileSse2(int jp, const int16_t* wt, int js, const int16_t* const
 #endif
 
 #ifdef OM_Q_AVX2
-/// AVX2: R rows x 16 pixels.
-template <int R, bool Vnni>
-__attribute__((target("avx2,avxvnni"), always_inline)) inline void qTileAvx2(int jp, const int16_t* wt, int js,
-                                                                             const int16_t* const* xr, int ps,
-                                                                             int32_t* acc) {
-    __m256i a[R][2];
-    for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm256_setzero_si256();
-    for (int j = 0; j < jp; ++j) {
-        const int16_t* x = xr[j] + size_t(ps) * 2;
-        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
-        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 16));
-        const int16_t* wj = wt + size_t(j) * js * 2;
-        for (int r = 0; r < R; ++r) {
-            int32_t pair;
-            std::memcpy(&pair, wj + 2 * r, 4);
-            const __m256i wv = _mm256_set1_epi32(pair);
-            if constexpr (Vnni) {   // the same exact sums in one instruction
-                a[r][0] = _mm256_dpwssd_avx_epi32(a[r][0], x0, wv);
-                a[r][1] = _mm256_dpwssd_avx_epi32(a[r][1], x1, wv);
-            } else {
-                a[r][0] = _mm256_add_epi32(a[r][0], _mm256_madd_epi16(x0, wv));
-                a[r][1] = _mm256_add_epi32(a[r][1], _mm256_madd_epi16(x1, wv));
-            }
-        }
+/// AVX2: R rows x 16 pixels. The two variants carry their own target
+/// attribute on purpose: with "avxvnni" enabled the compiler may fuse
+/// vpmaddwd + vpaddd into vpdpwssd by itself, so the variant without VNNI
+/// must be built for plain AVX2 only (it crashed CPUs without AVX-VNNI).
+#define OM_Q_TILE_AVX2(NAME, TGT, VNNI)                                                                   \
+    template <int R>                                                                                       \
+    __attribute__((target(TGT), always_inline)) inline void NAME(int jp, const int16_t* wt, int js,        \
+                                                                 const int16_t* const* xr, int ps,         \
+                                                                 int32_t* acc) {                           \
+        __m256i a[R][2];                                                                                   \
+        for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm256_setzero_si256();                            \
+        for (int j = 0; j < jp; ++j) {                                                                     \
+            const int16_t* x = xr[j] + size_t(ps) * 2;                                                     \
+            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));                    \
+            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 16));               \
+            const int16_t* wj = wt + size_t(j) * js * 2;                                                   \
+            for (int r = 0; r < R; ++r) {                                                                  \
+                int32_t pair;                                                                              \
+                std::memcpy(&pair, wj + 2 * r, 4);                                                         \
+                const __m256i wv = _mm256_set1_epi32(pair);                                                \
+                a[r][0] = VNNI(a[r][0], x0, wv);                                                           \
+                a[r][1] = VNNI(a[r][1], x1, wv);                                                           \
+            }                                                                                              \
+        }                                                                                                  \
+        for (int r = 0; r < R; ++r) {                                                                      \
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + r * 16), a[r][0]);                        \
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + r * 16 + 8), a[r][1]);                    \
+        }                                                                                                  \
     }
-    for (int r = 0; r < R; ++r) {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + r * 16), a[r][0]);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + r * 16 + 8), a[r][1]);
-    }
-}
+#define OM_Q_MADD_AVX2(a, x, w) _mm256_add_epi32(a, _mm256_madd_epi16(x, w))
+#define OM_Q_DP_AVX2(a, x, w) _mm256_dpwssd_avx_epi32(a, x, w)   // the same exact sums in one instruction
+OM_Q_TILE_AVX2(qTileAvx2, "avx2", OM_Q_MADD_AVX2)
+OM_Q_TILE_AVX2(qTileAvxVnni, "avx2,avxvnni", OM_Q_DP_AVX2)
 #endif
 
 #ifdef OM_Q_AVX512
-/// AVX-512 (BW): R rows x 32 pixels.
-template <int R, bool Vnni>
-__attribute__((target("avx512f,avx512bw,avx512vnni"), always_inline)) inline void qTileAvx512(int jp, const int16_t* wt, int js,
-                                                                                   const int16_t* const* xr, int ps,
-                                                                                   int32_t* acc) {
-    __m512i a[R][2];
-    for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm512_setzero_si512();
-    for (int j = 0; j < jp; ++j) {
-        const int16_t* x = xr[j] + size_t(ps) * 2;
-        const __m512i x0 = _mm512_loadu_si512(x);
-        const __m512i x1 = _mm512_loadu_si512(x + 32);
-        const int16_t* wj = wt + size_t(j) * js * 2;
-        for (int r = 0; r < R; ++r) {
-            int32_t pair;
-            std::memcpy(&pair, wj + 2 * r, 4);
-            const __m512i wv = _mm512_set1_epi32(pair);
-            if constexpr (Vnni) {
-                a[r][0] = _mm512_dpwssd_epi32(a[r][0], x0, wv);
-                a[r][1] = _mm512_dpwssd_epi32(a[r][1], x1, wv);
-            } else {
-                a[r][0] = _mm512_add_epi32(a[r][0], _mm512_madd_epi16(x0, wv));
-                a[r][1] = _mm512_add_epi32(a[r][1], _mm512_madd_epi16(x1, wv));
-            }
-        }
+/// AVX-512 (BW): R rows x 32 pixels; target per variant as for AVX2.
+#define OM_Q_TILE_AVX512(NAME, TGT, VNNI)                                                                 \
+    template <int R>                                                                                       \
+    __attribute__((target(TGT), always_inline)) inline void NAME(int jp, const int16_t* wt, int js,        \
+                                                                 const int16_t* const* xr, int ps,         \
+                                                                 int32_t* acc) {                           \
+        __m512i a[R][2];                                                                                   \
+        for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = _mm512_setzero_si512();                            \
+        for (int j = 0; j < jp; ++j) {                                                                     \
+            const int16_t* x = xr[j] + size_t(ps) * 2;                                                     \
+            const __m512i x0 = _mm512_loadu_si512(x);                                                      \
+            const __m512i x1 = _mm512_loadu_si512(x + 32);                                                 \
+            const int16_t* wj = wt + size_t(j) * js * 2;                                                   \
+            for (int r = 0; r < R; ++r) {                                                                  \
+                int32_t pair;                                                                              \
+                std::memcpy(&pair, wj + 2 * r, 4);                                                         \
+                const __m512i wv = _mm512_set1_epi32(pair);                                                \
+                a[r][0] = VNNI(a[r][0], x0, wv);                                                           \
+                a[r][1] = VNNI(a[r][1], x1, wv);                                                           \
+            }                                                                                              \
+        }                                                                                                  \
+        for (int r = 0; r < R; ++r) {                                                                      \
+            _mm512_storeu_si512(acc + r * 32, a[r][0]);                                                    \
+            _mm512_storeu_si512(acc + r * 32 + 16, a[r][1]);                                               \
+        }                                                                                                  \
     }
-    for (int r = 0; r < R; ++r) {
-        _mm512_storeu_si512(acc + r * 32, a[r][0]);
-        _mm512_storeu_si512(acc + r * 32 + 16, a[r][1]);
-    }
-}
+#define OM_Q_MADD_AVX512(a, x, w) _mm512_add_epi32(a, _mm512_madd_epi16(x, w))
+#define OM_Q_DP_AVX512(a, x, w) _mm512_dpwssd_epi32(a, x, w)
+OM_Q_TILE_AVX512(qTileAvx512, "avx512f,avx512bw", OM_Q_MADD_AVX512)
+OM_Q_TILE_AVX512(qTileAvx512Vnni, "avx512f,avx512bw,avx512vnni", OM_Q_DP_AVX512)
 #endif
 
 /// Writes an R x N block of sums as floats (scalar: the same as dequant1 per value).
@@ -1015,49 +1018,34 @@ void quantCols(const float* const* rows, int jn, int p0, int p1, int P2, int16_t
 }
 
 #ifdef OM_Q_AVX2
-template <bool Vnni>
-__attribute__((target("avx2,avxvnni"), noinline)) int qStripsAvx2(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq,
-                                                          const int16_t* Wp, const float* sw, const float* b,
-                                                          const int16_t* const* xr, const float* sx, int P, float* out) {
-    const int coFull = co0 + (co1 - co0) / kG * kG;
-    alignas(32) int32_t acc[kG * 16];
-    int ps = p0;
-    for (; ps + 16 <= p1; ps += 16) {
-        for (int cs = co0; cs < coFull; cs += kG) {
-            qTileAvx2<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, xr, ps, acc);
-            qStore<kG, 16>(acc, cs, ps, sw, b, sx, P, out);
-        }
-        for (int co = coFull; co < co1; ++co) {
-            qTileAvx2<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, xr, ps, acc);
-            qStore<1, 16>(acc, co, ps, sw, b, sx, P, out);
-        }
+/// Strips over a tile kernel; each instance gets the tile's target (see qTileAvx2).
+#define OM_Q_STRIPS(NAME, TGT, TILE, N)                                                                   \
+    __attribute__((target(TGT), noinline)) int NAME(int co0, int co1, int p0, int p1, int jp,              \
+                                                    const int16_t* Wq, const int16_t* Wp, const float* sw, \
+                                                    const float* b, const int16_t* const* xr,              \
+                                                    const float* sx, int P, float* out) {                  \
+        const int coFull = co0 + (co1 - co0) / kG * kG;                                                    \
+        alignas(64) int32_t acc[kG * N];                                                                   \
+        int ps = p0;                                                                                       \
+        for (; ps + N <= p1; ps += N) {                                                                    \
+            for (int cs = co0; cs < coFull; cs += kG) {                                                    \
+                TILE<kG>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, xr, ps, acc);                         \
+                qStore<kG, N>(acc, cs, ps, sw, b, sx, P, out);                                             \
+            }                                                                                              \
+            for (int co = coFull; co < co1; ++co) {                                                        \
+                TILE<1>(jp, Wq + size_t(co) * jp * 2, 1, xr, ps, acc);                                     \
+                qStore<1, N>(acc, co, ps, sw, b, sx, P, out);                                              \
+            }                                                                                              \
+        }                                                                                                  \
+        return ps;                                                                                         \
     }
-    return ps;
-}
+OM_Q_STRIPS(qStripsAvx2, "avx2", qTileAvx2, 16)
+OM_Q_STRIPS(qStripsAvxVnni, "avx2,avxvnni", qTileAvxVnni, 16)
 #endif
 
 #ifdef OM_Q_AVX512
-template <bool Vnni>
-__attribute__((target("avx512f,avx512bw,avx512vnni"), noinline)) int qStripsAvx512(int co0, int co1, int p0, int p1, int jp,
-                                                                        const int16_t* Wq, const int16_t* Wp,
-                                                                        const float* sw, const float* b,
-                                                                        const int16_t* const* xr, const float* sx,
-                                                                        int P, float* out) {
-    const int coFull = co0 + (co1 - co0) / kG * kG;
-    alignas(64) int32_t acc[kG * 32];
-    int ps = p0;
-    for (; ps + 32 <= p1; ps += 32) {
-        for (int cs = co0; cs < coFull; cs += kG) {
-            qTileAvx512<kG, Vnni>(jp, Wp + size_t(cs / kG) * jp * kG * 2, kG, xr, ps, acc);
-            qStore<kG, 32>(acc, cs, ps, sw, b, sx, P, out);
-        }
-        for (int co = coFull; co < co1; ++co) {
-            qTileAvx512<1, Vnni>(jp, Wq + size_t(co) * jp * 2, 1, xr, ps, acc);
-            qStore<1, 32>(acc, co, ps, sw, b, sx, P, out);
-        }
-    }
-    return ps;
-}
+OM_Q_STRIPS(qStripsAvx512, "avx512f,avx512bw", qTileAvx512, 32)
+OM_Q_STRIPS(qStripsAvx512Vnni, "avx512f,avx512bw,avx512vnni", qTileAvx512Vnni, 32)
 #endif
 
 #ifdef OM_Q_SSE2
@@ -1085,12 +1073,12 @@ void qgemmBlock(int co0, int co1, int p0, int p1, int jp, const int16_t* Wq, con
     int ps = p0;
     switch (qIsa()) {
 #ifdef OM_Q_AVX512
-        case QIsa::Avx512Vnni: ps = qStripsAvx512<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
-        case QIsa::Avx512: ps = qStripsAvx512<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
+        case QIsa::Avx512Vnni: ps = qStripsAvx512Vnni(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
+        case QIsa::Avx512: ps = qStripsAvx512(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
 #endif
 #ifdef OM_Q_AVX2
-        case QIsa::AvxVnni: ps = qStripsAvx2<true>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
-        case QIsa::Avx2: ps = qStripsAvx2<false>(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
+        case QIsa::AvxVnni: ps = qStripsAvxVnni(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
+        case QIsa::Avx2: ps = qStripsAvx2(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
 #endif
 #ifdef OM_Q_SSE2
         case QIsa::Sse2: ps = qStripsSse2(co0, co1, ps, p1, jp, Wq, Wp, sw, b, xr, sx, P, out); break;
