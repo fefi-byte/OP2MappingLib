@@ -136,7 +136,9 @@ independent work and the network never runs over the whole map at once
   work for the rims and no parallelism to win it back.
 
 - At most 8 fill chunks (32-bit builds: 4) are painted at the same time
-  (`fillLive`); each gets its share of the threads. Every chunk holds a
+  (`fillLive`); each gets its share of the threads, the rest of the
+  division one more each for the first chunks (15 threads, 8 live: seven
+  with 2, one with 1), so every thread count uses all its threads. Every chunk holds a
   network window of its own (about 40 MB at 128 cells plus rims), so the
   peak memory does not grow with the thread count (1024x512: about 830 MB
   during the fill with 8, 670 MB with 4). One chunk uses its threads only

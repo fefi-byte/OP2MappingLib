@@ -425,9 +425,13 @@ struct Painter {
             // the memory does not grow with the thread count.
             const int n = static_cast<int>(todo.size()), live = std::max(1, std::min(n, fillLive));
             std::atomic<int> next{0};
-            pool.run(live, [&](int) {
+            // The threads split over the live chunks, the rest one each to
+            // the first ones (15 threads, 8 live: 2,2,...,2,1), so every
+            // thread count uses all its threads.
+            const int T = pool.threads();
+            pool.run(live, [&](int i) {
                 timing::Mute mute;
-                nn::Pool own(std::max(1, pool.threads() / live));
+                nn::Pool own(std::max(1, T / live + (i < T % live ? 1 : 0)));
                 own.setInt8(pool.int8());
                 for (int j; (j = next.fetch_add(1)) < n;) {
                     const int c = todo[size_t(j)], cx = c % cw, cy = c / cw;
