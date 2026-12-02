@@ -1491,6 +1491,7 @@ void Sep::operator()(Act& x, Pool& pool) const {
     const int want = 3 * pool.threads();
     while (strip > 64 && (P + size_t(strip) - 1) / size_t(strip) < size_t(want)) strip /= 2;
     const int strips = static_cast<int>((P + size_t(strip) - 1) / size_t(strip));
+    const bool q8 = pool.int8();
     pool.run(strips, [&](int si) {
         const size_t p0 = size_t(si) * size_t(strip);
         const int n = static_cast<int>(std::min(P - p0, size_t(strip)));
@@ -1501,10 +1502,33 @@ void Sep::operator()(Act& x, Pool& pool) const {
         float* e = buf.data();
         float* f = e + size_t(c2) * n;
         for (int j = 0; j < c; ++j) rows[size_t(j)] = d.ch(j) + p0;
-        gemmBlock(0, c2, 0, n, c, b.w, b.packed.data(), b.b, rows.data(), n, e);
-        for (int j = 0; j < c2; ++j) geluRow(e + size_t(j) * n, size_t(n));
-        for (int j = 0; j < c2; ++j) rows[size_t(j)] = e + size_t(j) * n;
-        gemmBlock(0, c, 0, n, c2, cc.w, cc.packed.data(), cc.b, rows.data(), n, f);
+        if (q8) {
+            // int8 (quality fast and sketch): each pixel column is quantised
+            // on its own, so strips give the same values as whole planes.
+            const int n2 = (n + 31) / 32 * 32;
+            thread_local std::vector<int16_t> xbuf;
+            thread_local std::vector<float> sbuf;
+            thread_local std::vector<const int16_t*> xr;
+            xbuf.resize(size_t(std::max(c, c2) + 1) / 2 * size_t(n2) * 2);
+            sbuf.resize(size_t(n2));
+            xr.resize(size_t(std::max(c, c2) + 1) / 2);
+            auto prod = [&](const Conv& cv, int jn, float* out) {
+                const int jp = (jn + 1) / 2;
+                quantCols(rows.data(), jn, 0, n, n2, xbuf.data(), sbuf.data());
+                for (int j = 0; j < jp; ++j) xr[size_t(j)] = xbuf.data() + size_t(j) * n2 * 2;
+                qgemmBlock(0, cv.cout, 0, n, jp, cv.qw.data(), cv.qwp.data(), cv.qs.data(), cv.b, xr.data(), sbuf.data(), n,
+                           out);
+            };
+            prod(b, c, e);
+            for (int j = 0; j < c2; ++j) geluRow(e + size_t(j) * n, size_t(n));
+            for (int j = 0; j < c2; ++j) rows[size_t(j)] = e + size_t(j) * n;
+            prod(cc, c2, f);
+        } else {
+            gemmBlock(0, c2, 0, n, c, b.w, b.packed.data(), b.b, rows.data(), n, e);
+            for (int j = 0; j < c2; ++j) geluRow(e + size_t(j) * n, size_t(n));
+            for (int j = 0; j < c2; ++j) rows[size_t(j)] = e + size_t(j) * n;
+            gemmBlock(0, c, 0, n, c2, cc.w, cc.packed.data(), cc.b, rows.data(), n, f);
+        }
         for (int ch = 0; ch < c; ++ch) {
             float* dst = x.ch(ch) + p0;
             const float* src = f + size_t(ch) * n;
