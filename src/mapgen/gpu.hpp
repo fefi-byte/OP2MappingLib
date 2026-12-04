@@ -43,6 +43,8 @@ void dropWeights();
 bool sketchRun(const SketchNet& net, int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone,
                Act& wallLogits, Act& groundLogits, Pool& pool);
 /// The tile network's body (TileNet::features) on the GPU; false as above.
+/// Small windows (below OM_MAPGEN_GPU_WAIT cells) from several threads run
+/// together in batches, several windows per dispatch (see gpu.cpp).
 bool tileFeatures(const TileNet& net, int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, Act& out,
                   Pool& pool);
 /// Name of the device in use ("" without one or when it is switched off).

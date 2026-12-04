@@ -609,7 +609,7 @@ Windows: the same source with clang-cl, e.g. `cmake -DCMAKE_TOOLCHAIN_FILE=
 .forgejo/clang-cl.cmake -DOML_ARCH=x64 -DOP2MAPLIB_GPU=ON
 -DOP2MAPLIB_VULKAN_INCLUDE=<dir with vulkan/ and vk_video/>` (only the
 headers; `vulkan-1.dll` comes with every GPU driver). The DLL grows from
-about 1.40 to 1.64 MB. Under Wine 10 (winevulkan on RADV) the x64 tests pass
+about 1.40 to 1.76 MB. Under Wine 10 (winevulkan on RADV) the x64 tests pass
 with the GPU, and check mode finds no differing value.
 
 The map must be the same with and without GPU, so the GPU gives the same
@@ -642,15 +642,31 @@ oml#19):
 - the input scale of the k x k int8 convolution (`m / 127`, `127 / m`) is
   computed on the GPU too (`scale.comp`, `divRN`).
 
-The GPU does one network at a time. The tile network runs for windows of very
-different sizes: fill's large windows wait for the GPU; a small one (the spots
-of patch and close gaps, which run in parallel, one thread each) runs on the
-CPU while another thread has the GPU - the result is the same either way. One
-GPU call costs some ms whatever its size (n5: ~5 ms for a 20x20 window, about
-140 dispatches; one CPU thread ~12 ms), so 16 CPU threads get through small
-windows faster than the GPU alone. `OM_MAPGEN_GPU_WAIT=<cells>` sets from
-which window size a thread waits (default 4096), `OM_MAPGEN_GPU_MIN=<cells>`
-keeps smaller windows on the CPU (default 0).
+The GPU does one network call at a time. The tile network runs for windows of
+very different sizes: fill's large windows run on their own, waiting for the
+GPU. The small ones (the spots of patch, close gaps and mend, which run in
+parallel, one thread each) go in **batches**: a thread puts its window in a
+queue; the first one finding no batch running takes all waiting windows (of
+the same network) and runs them together, and the windows that come in
+meanwhile go in the next batch. One call costs about the same number of
+dispatches whatever its size (~100), so the batch shares that cost. The
+shaders take a window table (binding 7 of every kernel, `common.glsl`: per
+level of the body - 0, 1, 2 halvings - and window the offset, height and
+width): a tensor holds the windows side by side in each channel plane, the
+spatial kernels find their window and stay inside it, and every window gets
+its own GroupNorm statistics and input scale - the same bits as one by one.
+For these small tensors there are kernels with more threads per output:
+`quantl.comp` (4 threads per pixel), `qgemm4` (4 outputs per thread instead of
+16, below `OM_MAPGEN_GPU_QL` cells, default 32768) and `gnorm.comp` (all
+GroupNorm statistics of a batch in one dispatch, one workgroup per window,
+instead of gstats + gfinal twice; needs `shaderInt64`, without it a batch's
+windows run one by one). Settings for measuring: `OM_MAPGEN_GPU_WAIT=<cells>`
+from which a window runs alone (default 4096; batching fill's windows too was
+slower), `OM_MAPGEN_GPU_BATCH=<n>` windows per batch at most (default 32;
+0 = no batches: a small window runs on the CPU while the GPU is busy, as
+before), `OM_MAPGEN_GPU_BATCH_CELLS` (default 65536), `OM_MAPGEN_GPU_MIN=
+<cells>` keeps smaller windows on the CPU (default 0), `OM_MAPGEN_GPU_INFO=1`
+prints the batches and GPU times at exit.
 
 Measured on n5 (Radeon 8060S, RADV, Vulkan 1.4; 16 CPU threads; the other
 agent and llama shared the machine): sketch network 1024x512 seed 3, 56 calls
@@ -665,8 +681,19 @@ close gaps 11.6 -> 10.2 s (small spots, see above). 256x256: 14.8 -> 10.3 s.
 `OM_MAPGEN_GPU=check` over the test suite and on 192x192 with one thread
 (1500 tile windows on the GPU): no value differs.
 
-Open: small spots in batches (several windows per dispatch, so patch and
-close gaps gain too); GroupNorm statistics of large tensors on a discrete GPU
+With batches (oml#19, run 4; same machine, the other agent running, load
+5-15; one after another): 1024x512 fast seed 3 **GPU 42.7 s** (before the
+batches 65.5 s, CPU 89.7 s), hash f154e88bbb219e7c all three; patch 23.6 ->
+9.8 s, close gaps 11.3 -> 5.1 s, mend 2.5 -> 1.1 s, fill 14.9 -> 14.0 s. About
+2300 batches of 7 windows on average, ~5 ms each. With
+`OM_MAPGEN_GPU_MEM=dev` 41.2 s, same hash. GPU memory peak 388 MB (dev 446
+MB). Check mode: test suite (1085 lines), 192x192 and 256x256 with cached,
+host and device memory, without int8 dot and with GPU statistics, and the
+x64 DLL under Wine: no value differs. More spot threads than CPU threads
+(larger batches) gained nothing. fill is now the largest part: its ~560
+windows of ~24000 cells take ~23 ms each on the GPU, one at a time.
+
+Open: GroupNorm statistics of large tensors on a discrete GPU
 are slow (gstats.comp, a serial fp64 chain: the sketch network takes 5.9 s
 instead of 2.9 s with `OM_MAPGEN_GPU_MEM=dev` on n5); a test on a real
 discrete GPU (RX 6950 XT, Windows); the editor setting.

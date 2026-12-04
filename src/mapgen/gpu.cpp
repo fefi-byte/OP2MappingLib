@@ -206,8 +206,8 @@ public:
         for (Buf* st : staged_) stageFree_[st->size].push_back(st);
         staged_.clear();
     }
-    long dispatches = 0, flushes = 0, batches = 0, batchWindows = 0, batchCells = 0;
-    double batchSec = 0, waitSec = 0;
+    long dispatches = 0, flushes = 0, batches = 0, batchWindows = 0, batchCells = 0, singles = 0, singleCells = 0;
+    double batchSec = 0, waitSec = 0, singleSec = 0;
 
 private:
     static void check(VkResult r, const char* what) {
@@ -559,6 +559,7 @@ Ctx& ctx() {
                 std::fprintf(stderr, "gpu peak memory %.1f MB\n", double(g.peak) / 1048576.0);
                 std::fprintf(stderr, "gpu: %ld batches of %ld small windows, %ld cells, %.3f s on the GPU; waiting for the GPU %.3f s (threads summed)\n",
                              g.batches, g.batchWindows, g.batchCells, g.batchSec, g.waitSec);
+                std::fprintf(stderr, "gpu: %ld large windows alone, %ld cells, %.3f s\n", g.singles, g.singleCells, g.singleSec);
             });
         return x;
     }();
@@ -602,7 +603,7 @@ struct Wins {
                 tab.push_back(uint32_t(h >> l));
                 tab.push_back(uint32_t(w >> l));
                 off += uint32_t(h >> l) * uint32_t(w >> l);
-                most[l] = std::max(most[l], uint32_t(h >> l) * uint32_t(w >> l));
+                most[l] = (std::max)(most[l], uint32_t(h >> l) * uint32_t(w >> l));
             }
             tot[l] = off;
         }
@@ -1108,7 +1109,13 @@ bool tileFeatures(const TileNet& net, int h, int w, const int32_t* tiles, const 
         std::unique_lock<std::mutex> lk(ctxLock(), std::defer_lock);
         if (cells >= waitFrom) lk.lock();
         else if (!lk.try_lock()) return false;
-        return tileRun(net, {&job}, pool);
+        const auto tb = std::chrono::steady_clock::now();
+        const bool ok = tileRun(net, {&job}, pool);
+        Ctx& g = ctx();
+        g.singleSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count();
+        ++g.singles;
+        g.singleCells += long(cells);
+        return ok;
     }
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> q(queueMu);
