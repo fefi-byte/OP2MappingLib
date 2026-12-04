@@ -598,8 +598,12 @@ copies of the weights are found by address and dropped when a model is freed.
 Memory: an integrated GPU (n5) works in host-cached memory the CPU can read;
 a discrete GPU keeps the tensors in device memory, with staging buffers and
 copies in the command stream for data in and out (`OM_MAPGEN_GPU_MEM=dev|
-cached|host` overrides). Buffers come from a pool that does not shrink
-during the process.
+cached|host` overrides). Buffers come from a pool in size classes (2^k
+and 1.5 * 2^k bytes, so windows of many sizes share them); after each network
+run, unused ones are freed while more than 512 MB is held
+(`OM_MAPGEN_GPU_LIMIT` in MB) - the GPU is shared with other programs. GPU
+memory peak on 1024x512 fast: 388 MB (n5), 444 MB with `OM_MAPGEN_GPU_MEM=dev`
+(without the limit and the classes it was 2.4 GB).
 
 Windows: the same source with clang-cl, e.g. `cmake -DCMAKE_TOOLCHAIN_FILE=
 .forgejo/clang-cl.cmake -DOML_ARCH=x64 -DOP2MAPLIB_GPU=ON

@@ -75,7 +75,8 @@ struct Buf {
     VkBuffer b = VK_NULL_HANDLE;
     VkDeviceMemory m = VK_NULL_HANDLE;
     void* p = nullptr;
-    size_t size = 0;
+    size_t size = 0;    ///< size class (bytes)
+    size_t alloc = 0;   ///< bytes of device memory
 };
 
 enum Kernel { kQuant, kQuantG, kChMax, kQGemm, kQConvK, kGStats, kNormDw, kNormApply, kAddUp2, kEmbed, kEmbedT, kScale, kGFinal, kKernels };
@@ -219,7 +220,7 @@ private:
     /// A buffer from the pool: tensors (stage = false: device memory with
     /// devMem, else mapped) or staging (mapped, host-visible).
     Buf* make(size_t bytes, bool stage) {
-        bytes = bytes < 4096 ? 4096 : (bytes + 65535) / 65536 * 65536;
+        bytes = sizeClass(bytes);
         auto& fl = (stage ? stageFree_ : free_)[bytes];
         if (!fl.empty()) {
             Buf* b = fl.back();
@@ -241,10 +242,48 @@ private:
         check(vkAllocateMemory(dev_, &ai, nullptr, &b->m), "memory");
         check(vkBindBufferMemory(dev_, b->b, b->m, 0), "bind");
         if (!devMem || stage) check(vkMapMemory(dev_, b->m, 0, VK_WHOLE_SIZE, 0, &b->p), "map");
-        held += mr.size;
+        b->alloc = size_t(mr.size);
+        held += b->alloc;
         peak = held > peak ? held : peak;
         return b;
     }
+    /// Sizes in classes of 2^k and 1.5 * 2^k bytes (at least 4096), so that
+    /// windows of many sizes share buffers (at most a third unused).
+    static size_t sizeClass(size_t bytes) {
+        size_t c = 4096;
+        while (c < bytes) {
+            const size_t mid = c + c / 2;
+            if (mid >= bytes) return mid;
+            c *= 2;
+        }
+        return c;
+    }
+    void destroy(Buf* b) {
+        vkDestroyBuffer(dev_, b->b, nullptr);
+        vkFreeMemory(dev_, b->m, nullptr);
+        held -= b->alloc;
+        delete b;
+    }
+
+public:
+    /// After a network: frees pooled buffers not in use, largest first, while
+    /// more than the limit is held (OM_MAPGEN_GPU_LIMIT in MB, default 512;
+    /// the GPU is shared with other programs). Weights stay.
+    void trim() {
+        static const size_t limit = [] {
+            const char* e = std::getenv("OM_MAPGEN_GPU_LIMIT");
+            return (e && *e ? size_t(std::strtoull(e, nullptr, 10)) : size_t(512)) << 20;
+        }();
+        flush();
+        for (auto* pool : {&stageFree_, &free_})
+            for (auto it = pool->rbegin(); it != pool->rend() && held > limit; ++it)
+                while (!it->second.empty() && held > limit) {
+                    destroy(it->second.back());
+                    it->second.pop_back();
+                }
+    }
+
+private:
     void begin() {
         if (recording_) return;
         check(vkResetCommandBuffer(cb_, 0), "reset");
@@ -856,6 +895,10 @@ bool sketchRun(const SketchNet& net, int h, int w, const int32_t* wall, const in
         groundLogits = Act(lg.c, h, w, Act::Uninit{});
         g.read(lw.b, wallLogits.v.data(), wallLogits.v.size() * sizeof(float));
         g.read(lg.b, groundLogits.v.data(), groundLogits.v.size() * sizeof(float));
+        lw = T();
+        lg = T();
+        hh = T();
+        g.trim();
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "op2maplib gpu: sketch failed (%s), CPU used\n", e.what());
@@ -909,6 +952,8 @@ bool tileFeatures(const TileNet& net, int h, int w, const int32_t* tiles, const 
         body(hh, net.body);
         out = Act(hh.c, h, w, Act::Uninit{});
         g.read(hh.b, out.v.data(), out.v.size() * sizeof(float));
+        hh = T();
+        g.trim();
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "op2maplib gpu: tile network failed (%s), CPU used\n", e.what());
