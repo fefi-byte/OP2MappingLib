@@ -582,11 +582,31 @@ An optional Vulkan compute path for the sketch network (`SketchNet::run`)
 and the tile network's body (`TileNet::features`), int8 (quality fast and
 sketch) only; project, softmax and the choices stay on the CPU. Built only with `-DOP2MAPLIB_GPU=ON` (needs the
 Vulkan headers; the loader `libvulkan.so.1` / `vulkan-1.dll` is opened at run
-time, so there is no link dependency). Switched on for now by the
-environment: `OM_MAPGEN_GPU=1` (GPU), `OM_MAPGEN_GPU=check` (GPU and CPU,
-stderr reports how many values differ; the CPU result is kept). Without a
-loader, without a real GPU (llvmpipe is skipped) or without the features
-below it runs on the CPU as before.
+time, so there is no link dependency). The setting `device` chooses: 0
+automatic, 1 CPU, 2 GPU (0 and 2 use a GPU where the build and the machine
+have one); `om_mapgen_gpu_name` tells which GPU is in use. The environment
+overrides it for measuring: `OM_MAPGEN_GPU=0|1`, `OM_MAPGEN_GPU=check` (GPU
+and CPU, stderr reports how many values differ; the CPU result is kept).
+Without a loader, without a real GPU (llvmpipe is skipped) or without the
+features below it runs on the CPU as before.
+
+Self test: the first run of each network (sketch, tile) on the GPU also runs
+on the CPU and the bits are compared; on a difference stderr says so and the
+GPU is not used again in the process (that run keeps the CPU result). The GPU
+copies of the weights are found by address and dropped when a model is freed.
+
+Memory: an integrated GPU (n5) works in host-cached memory the CPU can read;
+a discrete GPU keeps the tensors in device memory, with staging buffers and
+copies in the command stream for data in and out (`OM_MAPGEN_GPU_MEM=dev|
+cached|host` overrides). Buffers come from a pool that does not shrink
+during the process.
+
+Windows: the same source with clang-cl, e.g. `cmake -DCMAKE_TOOLCHAIN_FILE=
+.forgejo/clang-cl.cmake -DOML_ARCH=x64 -DOP2MAPLIB_GPU=ON
+-DOP2MAPLIB_VULKAN_INCLUDE=<dir with vulkan/ and vk_video/>` (only the
+headers; `vulkan-1.dll` comes with every GPU driver). The DLL grows from
+about 1.40 to 1.64 MB. Under Wine 10 (winevulkan on RADV) the x64 tests pass
+with the GPU, and check mode finds no differing value.
 
 The map must be the same with and without GPU, so the GPU gives the same
 bits as the CPU (a 1-ULP difference in GELU changed ~90 % of the tiles, see
@@ -641,10 +661,11 @@ close gaps 11.6 -> 10.2 s (small spots, see above). 256x256: 14.8 -> 10.3 s.
 `OM_MAPGEN_GPU=check` over the test suite and on 192x192 with one thread
 (1500 tile windows on the GPU): no value differs.
 
-Open (step 3): small spots in batches (several windows per dispatch), device
-memory with copies for discrete GPUs, Windows build, an editor setting
-(automatic / CPU / GPU), a start-up self test, weights cached per model
-instead of per pointer.
+Open: small spots in batches (several windows per dispatch, so patch and
+close gaps gain too); GroupNorm statistics of large tensors on a discrete GPU
+are slow (gstats.comp, a serial fp64 chain: the sketch network takes 5.9 s
+instead of 2.9 s with `OM_MAPGEN_GPU_MEM=dev` on n5); a test on a real
+discrete GPU (RX 6950 XT, Windows); the editor setting.
 
 ## The network file
 

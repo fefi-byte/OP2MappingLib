@@ -79,7 +79,7 @@ if(OP2MAPLIB_GPU)
     target_include_directories(op2maplib PRIVATE ${OP2MAPLIB_VULKAN_INCLUDE})
     target_compile_definitions(op2maplib PRIVATE OM_GPU)
     target_link_libraries(op2maplib PRIVATE ${CMAKE_DL_LIBS})
-    if(NOT MSVC)
+    if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         # Vulkan structs are set up as {sType} with the rest zeroed on purpose.
         set_source_files_properties(src/mapgen/gpu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()

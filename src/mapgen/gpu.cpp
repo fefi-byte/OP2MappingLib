@@ -258,7 +258,8 @@ private:
 #if defined(_WIN32)
         HMODULE lib = LoadLibraryA("vulkan-1.dll");
         if (!lib) throw std::runtime_error("no vulkan-1.dll");
-        auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(lib, "vkGetInstanceProcAddr"));
+        auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            reinterpret_cast<void*>(GetProcAddress(lib, "vkGetInstanceProcAddr")));
 #else
         void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!lib) throw std::runtime_error("no libvulkan.so.1");
