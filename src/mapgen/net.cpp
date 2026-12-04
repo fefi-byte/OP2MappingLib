@@ -1,10 +1,14 @@
 // Inference engine of the learned map generator; see net.hpp.
 #include "net.hpp"
 #include "timing.hpp"
+#ifdef OM_GPU
+#include "gpu.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -1350,22 +1354,30 @@ namespace {
 /// Mean and 1 / deviation of each of the 8 groups of x (GroupNorm, eps 1e-5):
 /// per channel in parallel, then per group in channel order.
 void groupStats(const Act& x, Pool& pool, double* mean, double* inv) {
-    const int groups = 8, per = x.c / groups;
-    const size_t P = x.plane();
-    std::vector<double> part(static_cast<size_t>(x.c));
-    pool.run(x.c, [&](int c) { part[size_t(c)] = laneSum(x.ch(c), P, 0.0); });
+    groupStatsOf(x.v.data(), x.c, x.plane(), pool, mean, inv);
+}
+
+}  // namespace
+
+void groupStatsOf(const float* data, int channels, size_t P, Pool& pool, double* mean, double* inv) {
+    const int groups = 8, per = channels / groups;
+    auto ch = [&](int c) { return data + size_t(c) * P; };
+    std::vector<double> part(static_cast<size_t>(channels));
+    pool.run(channels, [&](int c) { part[size_t(c)] = laneSum(ch(c), P, 0.0); });
     for (int g = 0; g < groups; ++g) {
         double s = 0;
         for (int c = g * per; c < (g + 1) * per; ++c) s += part[size_t(c)];
         mean[g] = s / (double(per) * double(P));
     }
-    pool.run(x.c, [&](int c) { part[size_t(c)] = laneSquares(x.ch(c), P, mean[c / per]); });
+    pool.run(channels, [&](int c) { part[size_t(c)] = laneSquares(ch(c), P, mean[c / per]); });
     for (int g = 0; g < groups; ++g) {
         double s = 0;
         for (int c = g * per; c < (g + 1) * per; ++c) s += part[size_t(c)];
         inv[g] = 1.0 / std::sqrt(s / (double(per) * double(P)) + 1e-5);
     }
 }
+
+namespace {
 
 /// The normalised value of channel c: (s - m) * sc + sh, as float.
 struct NormOf {
@@ -1642,6 +1654,41 @@ void SketchNet::load(const Weights& wt) {
 
 void SketchNet::run(int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone, Act& wallLogits,
                     Act& groundLogits, Pool& pool) const {
+#ifdef OM_GPU
+    // Prototype (oml#19): with OM_MAPGEN_GPU on the GPU; "check" also on the
+    // CPU, reporting values whose bits differ (the CPU result is kept).
+    if (gpu::mode() != 0 && pool.int8()) {
+        Act gw, gg;
+        bool ok;
+        {
+            gen::timing::Scope tm("nn: sketch net on the GPU");
+            ok = gpu::sketchRun(*this, h, w, wall, ground, zone, gw, gg, pool);
+        }
+        if (ok && gpu::mode() == 1) {
+            wallLogits = std::move(gw);
+            groundLogits = std::move(gg);
+            return;
+        }
+        if (ok) {
+            runCpu(h, w, wall, ground, zone, wallLogits, groundLogits, pool);
+            size_t diff = 0, n = 0;
+            auto cmp = [&](const Act& a, const Act& b) {
+                n += b.v.size();
+                if (a.v.size() != b.v.size()) { diff += b.v.size(); return; }
+                for (size_t i = 0; i < a.v.size(); ++i) diff += std::memcmp(&a.v[i], &b.v[i], 4) != 0;
+            };
+            cmp(gw, wallLogits);
+            cmp(gg, groundLogits);
+            std::fprintf(stderr, "gpu check: sketch %dx%d, %zu of %zu values differ\n", w, h, diff, n);
+            return;
+        }
+    }
+#endif
+    runCpu(h, w, wall, ground, zone, wallLogits, groundLogits, pool);
+}
+
+void SketchNet::runCpu(int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone, Act& wallLogits,
+                       Act& groundLogits, Pool& pool) const {
     Act x = pos(borderPlanes(h, w, 8.f), pool);
     const size_t P = size_t(h) * w;
     pool.run(width, [&](int c) {

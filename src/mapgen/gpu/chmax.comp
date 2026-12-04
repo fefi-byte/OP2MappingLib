@@ -1,0 +1,25 @@
+#version 450
+// max |x| of each channel (one workgroup per channel; max is exact in any order).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer M { float mx[]; };
+layout(push_constant) uniform PC { uint P; } pc;
+shared float part[256];
+
+void main() {
+    const uint c = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    float m = 0.0;
+    for (uint p = t; p < pc.P; p += 256u) {
+        const float a = abs(x[c * pc.P + p]);
+        m = a > m ? a : m;
+    }
+    part[t] = m;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s) part[t] = part[t + s] > part[t] ? part[t + s] : part[t];
+        barrier();
+    }
+    if (t == 0u) mx[c] = part[0];
+}

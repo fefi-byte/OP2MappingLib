@@ -1,0 +1,17 @@
+#version 450
+// Sketch input embedding: d = ((ew[wall] + eb[ground]) + ez[zone]) + d.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer D { float d[]; };
+layout(std430, binding = 1) readonly buffer I { int idx[]; };   // wall, ground, zone planes
+layout(std430, binding = 2) readonly buffer E { float emb[]; };  // ew (10 x w), eb (6 x w), ez (3 x w)
+layout(push_constant) uniform PC { uint P, w; } pc;
+
+void main() {
+    const uint p = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    if (p >= pc.P) return;
+    const uint wl = uint(idx[p]), g = uint(idx[pc.P + p]), z = uint(idx[2u * pc.P + p]);
+    precise float t = ((emb[wl * pc.w + c] + emb[(10u + g) * pc.w + c]) + emb[(16u + z) * pc.w + c]) + d[c * pc.P + p];
+    d[c * pc.P + p] = t;
+}

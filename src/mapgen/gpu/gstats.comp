@@ -1,0 +1,67 @@
+#version 450
+// GroupNorm statistics (laneSum / laneSquares in net.cpp): lane l of channel c
+// sums, in double and in index order, the elements i with i % 8 == l.
+// mode 0: double(v) - 0.0; mode 1: (double(v) - mean[c / per])^2.
+// One workgroup per channel: all 256 threads load a block of 1024 values into
+// shared memory, then threads 0..7 add their lane's 128 values in order (the
+// sums are a serial chain per lane; only the loads run in parallel).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer M { double mean[]; };
+layout(std430, binding = 2) writeonly buffer L { double lanes[]; };
+layout(push_constant) uniform PC { uint P, c, per, mode; } pc;
+
+/// double(f), exactly, with integer steps only (a float -> double conversion
+/// is a slow fp64 instruction on most GPUs). Denormals are normalised.
+double f2d(float f) {
+    const uint u = floatBitsToUint(f), sign = u & 0x80000000u;
+    int e = int((u >> 23) & 0xffu);
+    uint m = u & 0x7fffffu;
+    if (e == 0) {
+        if (m == 0u) return packDouble2x32(uvec2(0u, sign));
+        const int sh = 23 - findMSB(m);
+        m = (m << uint(sh)) & 0x7fffffu;
+        e = 1 - sh;
+    }
+    const uint ed = e == 255 ? 2047u : uint(e + 896);
+    return packDouble2x32(uvec2(m << 29, sign | (ed << 20) | (m >> 3)));
+}
+
+const uint BLK = 1024u;
+shared float blk[BLK];
+
+void main() {
+    const uint c = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    const double centre = pc.mode == 0u ? 0.0LF : mean[c / pc.per];
+    precise double s = 0.0LF;
+    for (uint b0 = 0u; b0 < pc.P; b0 += BLK) {
+        for (uint i = t; i < BLK; i += 256u) blk[i] = b0 + i < pc.P ? x[c * pc.P + b0 + i] : 0.0;
+        barrier();
+        if (t < 8u) {
+            const uint n = min(BLK, pc.P - b0);
+            uint i = t;
+            for (; i + 120u < n; i += 128u) {   // 16 values of the lane at once: the loads overlap
+                float v[16];
+                [[unroll]] for (uint u = 0u; u < 16u; ++u) v[u] = blk[i + 8u * u];
+                if (pc.mode == 0u) {   // double(v) - 0.0 is double(v), also for -0
+                    [[unroll]] for (uint u = 0u; u < 16u; ++u) s = s + f2d(v[u]);
+                } else {
+                    [[unroll]] for (uint u = 0u; u < 16u; ++u) {
+                        precise double d = f2d(v[u]) - centre;
+                        s = s + d * d;
+                    }
+                }
+            }
+            for (; i < n; i += 8u) {
+                precise double d = f2d(blk[i]) - centre;
+                if (pc.mode == 0u) s = s + d;
+                else s = s + d * d;
+            }
+        }
+        barrier();
+    }
+    if (t < 8u) lanes[c * 8u + t] = s;
+}

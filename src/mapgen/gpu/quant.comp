@@ -1,0 +1,41 @@
+#version 450
+// Per-pixel int8 quantisation (quantCols): column p = the jn input values of
+// output pixel p; sx[p] = max |x| / 127. mode 0: 1x1 (value j of p is
+// x[j][p]); mode 1: k x k stride k (j = (c, ky, kx), from the full-size input).
+// Output: q[(j / 4) * P + p], 4 signed bytes per word (zero beyond jn).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Q { uint q[]; };
+layout(std430, binding = 2) writeonly buffer S { float sx[]; };
+layout(push_constant) uniform PC { uint P, jn, mode, k, inW, outW, inPlane; } pc;
+
+float val(uint j, uint p) {
+    if (pc.mode == 0u) return x[j * pc.P + p];
+    const uint kk = pc.k * pc.k, c = j / kk, ky = (j / pc.k) % pc.k, kx = j % pc.k;
+    const uint oy = p / pc.outW, ox = p % pc.outW;
+    return x[c * pc.inPlane + (oy * pc.k + ky) * pc.inW + ox * pc.k + kx];
+}
+
+void main() {
+    const uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.P) return;
+    float m = 0.0;
+    for (uint j = 0u; j < pc.jn; ++j) {
+        const float a = abs(val(j, p));
+        m = a > m ? a : m;
+    }
+    sx[p] = m > 0.0 ? divRN(m, 127.0) : 0.0;
+    const float inv = m > 0.0 ? divRN(127.0, m) : 0.0;
+    const uint words = (pc.jn + 3u) / 4u;
+    for (uint w = 0u; w < words; ++w) {
+        uint u = 0u;
+        for (uint e = 0u; e < 4u; ++e) {
+            const uint j = w * 4u + e;
+            const int v = j < pc.jn ? quant1(val(j, p), inv) : 0;
+            u |= (uint(v) & 0xffu) << (8u * e);
+        }
+        q[w * pc.P + p] = u;
+    }
+}

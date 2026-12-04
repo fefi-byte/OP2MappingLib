@@ -576,6 +576,52 @@ softmax of the tile network (`net: softmax + weights`, double precision,
 the same for float and int8) was 3.1 s before its `exp` lost the C library
 calls, 1.7 s after (Windows DLL under Wine: 7.2 s -> 1.1 s).
 
+## GPU (prototype, oml#19)
+
+An optional Vulkan compute path, so far for the sketch network only
+(`SketchNet::run`, int8). Built only with `-DOP2MAPLIB_GPU=ON` (needs the
+Vulkan headers; the loader `libvulkan.so.1` / `vulkan-1.dll` is opened at run
+time, so there is no link dependency). Switched on for now by the
+environment: `OM_MAPGEN_GPU=1` (GPU), `OM_MAPGEN_GPU=check` (GPU and CPU,
+stderr reports how many values differ; the CPU result is kept). Without a
+loader, without a real GPU (llvmpipe is skipped) or without the features
+below it runs on the CPU as before.
+
+The map must be the same with and without GPU, so the GPU gives the same
+bits as the CPU (a 1-ULP difference in GELU changed ~90 % of the tiles, see
+oml#19):
+
+- shaders (`src/mapgen/gpu/*.comp`, SPIR-V in `gpu/shaders.inc`, rebuilt by
+  `tools/gpu_shaders.sh` with glslangValidator) run with float controls:
+  fp32 denormals kept, round to nearest even, signed zeros kept; every float
+  temporary is `precise` (no FMA, source order). The device must offer
+  `shaderDenormPreserveFloat32`, `shaderRoundingModeRTEFloat32`,
+  `shaderSignedZeroInfNanPreserveFloat32`, `shaderFloat64` and push
+  descriptors;
+- the int8 products are exact integers (with `VK_KHR_shader_integer_dot_product`
+  the packed `dot4`, else unpacked bytes);
+- division (`m / 127`, `127 / m`, the GELU reciprocal) is made correctly
+  rounded: the GPU quotient is moved to the nearest float by exact integer
+  comparisons with the midpoints to its neighbours (`divRN`; fp64 fallback
+  for denormal or extreme operands);
+- float constants are given as bit patterns of the C++ values;
+- GroupNorm's sums are a serial chain of double additions per lane (fixed
+  order). On an integrated GPU the tensors live in host-cached memory and the
+  CPU computes the statistics with its own code (`groupStatsOf`); otherwise
+  the shader `gstats.comp` (same lanes, same order; slow, fp64 chain).
+  `OM_MAPGEN_GPU_STATS=cpu|gpu`, `OM_MAPGEN_GPU_MEM=cached|dev` override.
+
+Measured on n5 (Radeon 8060S, RADV, Vulkan 1.4; 16 CPU threads; the other
+agent and llama shared the machine): sketch network 1024x512 seed 3, 56 calls
+of 512x256: CPU 4.9 s, GPU 2.7-2.9 s, same sketch hash a23c05cab5c6030a;
+GPU memory peak 238 MB. `OM_MAPGEN_GPU_PROF=1` times each kernel kind (one
+submit per kernel, so the sum is higher than the real run).
+
+Open (step 3): the tile network (the bulk of the painting time), device
+memory with copies for discrete GPUs, Windows build, an editor setting
+(automatic / CPU / GPU), a start-up self test, weights cached per model
+instead of per pointer.
+
 ## The network file
 
 `profiles/op2-net.bin` (4.5 MB) holds both networks (weights as float16) and

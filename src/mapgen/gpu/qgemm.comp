@@ -1,0 +1,42 @@
+#version 450
+// int8 product (qgemm): out[co][p] = (float(acc) * sw[co]) * sx[p] + b[co],
+// acc = sum_j w[co][j] * q[j][p] as an exact int32 (order does not matter).
+// epi 0: store; 1: store gelu(value); 2: out += value. sxConst != 0: sx is
+// the push constant sxv for every pixel.
+// A thread: one pixel x 16 output channels, each input word read once; the
+// weight words have the same address in every thread (scalar loads on AMD).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { uint q[]; };
+layout(std430, binding = 1) readonly buffer S { float sx[]; };
+layout(std430, binding = 2) readonly buffer W { uint wq[]; };
+layout(std430, binding = 3) readonly buffer SW { float sw[]; };
+layout(std430, binding = 4) readonly buffer B { float bias[]; };
+layout(std430, binding = 5) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint P, jn, epi, sxConst; float sxv; uint cout; } pc;
+
+const uint CO = 16u;
+
+void main() {
+    const uint p = gl_GlobalInvocationID.x, co0 = gl_WorkGroupID.y * CO;
+    const uint words = (pc.jn + 3u) / 4u, nco = min(CO, pc.cout - co0);
+    if (p >= pc.P) return;
+    int acc[CO];
+    [[unroll]] for (uint r = 0u; r < CO; ++r) acc[r] = 0;
+    for (uint w = 0u; w < words; ++w) {
+        const uint a = q[w * pc.P + p];
+        [[unroll]] for (uint r = 0u; r < CO; ++r)
+            if (r < nco) acc[r] += dot4(a, wq[(co0 + r) * words + w]);
+    }
+    const float s = pc.sxConst != 0u ? pc.sxv : sx[p];
+    for (uint r = 0u; r < nco; ++r) {
+        const uint co = co0 + r;
+        precise float v = (float(acc[r]) * sw[co]) * s + bias[co];
+        const uint i = co * pc.P + p;
+        if (pc.epi == 1u) v = geluOne(v);
+        if (pc.epi == 2u) { precise float t = o[i] + v; o[i] = t; }
+        else o[i] = v;
+    }
+}

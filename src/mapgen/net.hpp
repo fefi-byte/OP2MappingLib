@@ -203,6 +203,9 @@ struct Sep {              ///< x + c(gelu(b(dw5(norm(x)))))
 
 /// GroupNorm with 8 groups and affine weights (eps 1e-5), in place.
 void groupNorm(Act& x, const float* gamma, const float* beta, Pool& pool);
+/// Mean and 1 / deviation of the 8 groups of `channels` planes of P floats,
+/// as groupNorm computes them (the GPU path uses it on shared memory).
+void groupStatsOf(const float* x, int channels, size_t P, Pool& pool, double* mean, double* inv);
 /// Exact GELU (erf form), in place.
 void gelu(Act& x, Pool& pool);
 /// Nearest-neighbour upsampling by 2, added onto `into` (into += up(x)).
@@ -229,6 +232,9 @@ struct SketchNet {
     void load(const Weights& wt);
     void run(int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone,
              Act& wallLogits, Act& groundLogits, Pool& pool) const;
+    /// run on the CPU only (run may use the GPU, see gpu.hpp).
+    void runCpu(int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone, Act& wallLogits,
+                Act& groundLogits, Pool& pool) const;
 };
 
 /// The tile network (smodell). Inputs per cell: tile 0..V+1 (V = open, V+1 =

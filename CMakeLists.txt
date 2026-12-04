@@ -46,6 +46,13 @@ set(OP2MAPLIB_SOURCES
     src/mapgen/shape.cpp
 )
 
+# Optional GPU path of the learned generator (Vulkan compute, prototype, oml#19):
+# needs the Vulkan headers to build; the loader is opened at run time.
+option(OP2MAPLIB_GPU "Build the Vulkan GPU path of the learned generator (prototype)" OFF)
+if(OP2MAPLIB_GPU)
+    list(APPEND OP2MAPLIB_SOURCES src/mapgen/gpu.cpp)
+endif()
+
 if(OP2MAPLIB_BUILD_SHARED)
     add_library(op2maplib SHARED ${OP2MAPLIB_SOURCES})
     # OP2MAPLIB_BUILD makes OM_API export the C functions; everything else stays hidden.
@@ -62,6 +69,20 @@ if(OP2MAPLIB_BUILD_SHARED)
 else()
     add_library(op2maplib STATIC ${OP2MAPLIB_SOURCES})
     target_compile_definitions(op2maplib PUBLIC OP2MAPLIB_STATIC)
+endif()
+
+if(OP2MAPLIB_GPU)
+    find_path(OP2MAPLIB_VULKAN_INCLUDE vulkan/vulkan.h)
+    if(NOT OP2MAPLIB_VULKAN_INCLUDE)
+        message(FATAL_ERROR "OP2MAPLIB_GPU needs the Vulkan headers (vulkan/vulkan.h)")
+    endif()
+    target_include_directories(op2maplib PRIVATE ${OP2MAPLIB_VULKAN_INCLUDE})
+    target_compile_definitions(op2maplib PRIVATE OM_GPU)
+    target_link_libraries(op2maplib PRIVATE ${CMAKE_DL_LIBS})
+    if(NOT MSVC)
+        # Vulkan structs are set up as {sType} with the rest zeroed on purpose.
+        set_source_files_properties(src/mapgen/gpu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
 endif()
 
 target_include_directories(op2maplib PUBLIC

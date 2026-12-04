@@ -1,0 +1,46 @@
+#version 450
+// k x k, stride 1, same padding, int8 (qconvK): one input scale (sxv); the
+// int sum over (c, ky, kx) of w * q with zeros outside (exact, any order),
+// then (float(acc) * sw) * sxv + b. Weights: wq[(co * k * k + tap) * cw + c / 4],
+// 4 channels per word (cin a multiple of 4). A thread: one pixel x 16 output
+// channels; weight words have the same address in every thread.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { uint q[]; };
+layout(std430, binding = 2) readonly buffer W { uint wq[]; };
+layout(std430, binding = 3) readonly buffer SW { float sw[]; };
+layout(std430, binding = 4) readonly buffer B { float bias[]; };
+layout(std430, binding = 5) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint H, W, cin, k; float sxv; uint cout; } pc;
+
+const uint CO = 16u;
+
+void main() {
+    const uint P = pc.H * pc.W, p = gl_GlobalInvocationID.x, co0 = gl_WorkGroupID.y * CO;
+    const uint kk = pc.k * pc.k, cw = pc.cin / 4u, per = kk * cw, nco = min(CO, pc.cout - co0);
+    if (p >= P) return;
+    const int y = int(p / pc.W), x = int(p % pc.W), pad = int(pc.k / 2u), k = int(pc.k);
+    int acc[CO];
+    [[unroll]] for (uint r = 0u; r < CO; ++r) acc[r] = 0;
+    for (int ky = 0; ky < k; ++ky) {
+        const int yy = y + ky - pad;
+        if (yy < 0 || yy >= int(pc.H)) continue;
+        for (int kx = 0; kx < k; ++kx) {
+            const int xx = x + kx - pad;
+            if (xx < 0 || xx >= int(pc.W)) continue;
+            const uint tap = uint(ky * k + kx), at = uint(yy) * pc.W + uint(xx);
+            for (uint c = 0u; c < cw; ++c) {
+                const uint a = q[c * P + at];
+                [[unroll]] for (uint r = 0u; r < CO; ++r)
+                    if (r < nco) acc[r] += dot4(a, wq[(co0 + r) * per + tap * cw + c]);
+            }
+        }
+    }
+    for (uint r = 0u; r < nco; ++r) {
+        const uint co = co0 + r;
+        precise float v = (float(acc[r]) * sw[co]) * pc.sxv + bias[co];
+        o[co * P + p] = v;
+    }
+}

@@ -1,0 +1,16 @@
+#version 450
+// into += nearest-neighbour upsampling of s by 2 (addUp2).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer I { float into[]; };
+layout(std430, binding = 1) readonly buffer S { float s[]; };
+layout(push_constant) uniform PC { uint H, W, sH, sW; } pc;
+
+void main() {
+    const uint P = pc.H * pc.W, p = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    if (p >= P) return;
+    const uint y = p / pc.W, x = p % pc.W;
+    precise float t = into[c * P + p] + s[c * pc.sH * pc.sW + (y / 2u) * pc.sW + x / 2u];
+    into[c * P + p] = t;
+}
