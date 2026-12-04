@@ -1,0 +1,61 @@
+#version 450
+// quant.comp for small tensors (the batched windows, oml#19): 4 lanes per
+// pixel share its channels (the maximum through shared memory, then each
+// lane quantises its words) - the same values as quant.comp, the serial
+// chain per thread a quarter as long. 16 pixels per workgroup.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Q { uint q[]; };
+layout(std430, binding = 2) writeonly buffer S { float sx[]; };
+layout(push_constant) uniform PC { uint P, jn, mode, k, lvl, inPlane; } pc;   // as quant.comp
+shared float red[64];
+
+float val(uint j, uint p) {
+    if (pc.mode == 0u) return x[j * pc.P + p];
+    const uint kk = pc.k * pc.k, c = j / kk, ky = (j / pc.k) % pc.k, kx = j % pc.k;
+    const uint wi = winOf(pc.lvl + 1u, p);
+    const uvec3 o = winAt(pc.lvl + 1u, wi), i = winAt(pc.lvl, wi);
+    const uint op = p - o.x, oy = op / o.z, ox = op % o.z;
+    return x[c * pc.inPlane + i.x + (oy * pc.k + ky) * i.z + ox * pc.k + kx];
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x, px = t % 16u, lane = t / 16u;
+    const uint p = gl_WorkGroupID.x * 16u + px, words = (pc.jn + 3u) / 4u;
+    const bool live = p < pc.P;
+    float m = 0.0;
+    if (live)
+        for (uint w = lane; w < words; w += 4u)
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint j = w * 4u + e;
+                if (j < pc.jn) {
+                    const float a = abs(val(j, p));
+                    m = a > m ? a : m;
+                }
+            }
+    red[t] = m;
+    barrier();
+    if (lane == 0u) {
+        for (uint l = 1u; l < 4u; ++l) {
+            const float a = red[px + 16u * l];
+            m = a > m ? a : m;
+        }
+        red[px] = m;
+    }
+    barrier();
+    m = red[px];
+    if (!live) return;
+    if (lane == 0u) sx[p] = m > 0.0 ? divRN(m, 127.0) : 0.0;
+    const float inv = m > 0.0 ? divRN(127.0, m) : 0.0;
+    for (uint w = lane; w < words; w += 4u) {
+        uint u = 0u;
+        for (uint e = 0u; e < 4u; ++e) {
+            const uint j = w * 4u + e;
+            const int v = j < pc.jn ? quant1(val(j, p), inv) : 0;
+            u |= (uint(v) & 0xffu) << (8u * e);
+        }
+        q[w * pc.P + p] = u;
+    }
+}

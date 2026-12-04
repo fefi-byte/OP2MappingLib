@@ -1,0 +1,185 @@
+#version 450
+// GroupNorm statistics of small windows in one dispatch (the batches of
+// oml#19): one workgroup per window does what gstats.comp (mode 0 and 1) and
+// gfinal.comp do in four - the same sums in the same order (lane l of
+// channel c adds the elements i % 8 == l in index order, in double; the
+// lanes and channels summed in order), the same correctly rounded division
+// and sqrt. 256 threads, each a few (channel, lane) chains; C * 8 <= 1024.
+// Functions copied from gstats.comp (f2d) and gfinal.comp.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 2) readonly buffer G { float gamma[]; };
+layout(std430, binding = 3) readonly buffer Be { float beta[]; };
+layout(std430, binding = 4) writeonly buffer N { float nm[]; };
+layout(push_constant) uniform PC { uint P, c, per, lvl; } pc;   // P of all windows
+
+shared double lanes[1024];
+shared double meanG[8];
+
+double f2d(float f) {
+    const uint u = floatBitsToUint(f), sign = u & 0x80000000u;
+    int e = int((u >> 23) & 0xffu);
+    uint m = u & 0x7fffffu;
+    if (e == 0) {
+        if (m == 0u) return packDouble2x32(uvec2(0u, sign));
+        const int sh = 23 - findMSB(m);
+        m = (m << uint(sh)) & 0x7fffffu;
+        e = 1 - sh;
+    }
+    const uint ed = e == 255 ? 2047u : uint(e + 896);
+    return packDouble2x32(uvec2(m << 29, sign | (ed << 20) | (m >> 3)));
+}
+
+uint64_t bitsOf(double d) {
+    const uvec2 u = unpackDouble2x32(d);
+    return (uint64_t(u.y) << 32) | uint64_t(u.x);
+}
+double ofBits(uint64_t b) { return packDouble2x32(uvec2(uint(b & 0xffffffffUL), uint(b >> 32))); }
+
+const uint64_t kHidden = 1UL << 52, kFrac = (1UL << 52) - 1UL;
+
+/// a / b, b > 0 normal, a finite (normal or zero), correctly rounded (nearest
+/// even): the mantissas divided bit by bit, then rounded with guard and sticky bit.
+double divD(double a, double b) {
+    const uint64_t ua = bitsOf(a), ub = bitsOf(b);
+    const uint64_t sign = ua & (1UL << 63);
+    const int ea = int((ua >> 52) & 0x7ffUL), eb = int((ub >> 52) & 0x7ffUL);
+    if (ea == 0 && (ua & kFrac) == 0UL) return a;   // +-0
+    if (ea == 0 || eb == 0 || ea == 2047 || eb == 2047) return a / b;   // not met here
+    uint64_t ma = (ua & kFrac) | kHidden;
+    const uint64_t mb = (ub & kFrac) | kHidden;
+    int e = ea - eb;
+    if (ma < mb) {
+        ma <<= 1;
+        e -= 1;
+    }
+    uint64_t q = 0UL, r = ma;
+    for (int i = 0; i < 54; ++i) {
+        q <<= 1;
+        if (r >= mb) {
+            r -= mb;
+            q |= 1UL;
+        }
+        r <<= 1;
+    }
+    uint64_t mant = q >> 1;
+    if ((q & 1UL) != 0UL && (r != 0UL || (mant & 1UL) != 0UL)) mant += 1UL;
+    if (mant == (kHidden << 1)) {
+        mant >>= 1;
+        e += 1;
+    }
+    const int be = e + 1023;
+    if (be <= 0 || be >= 2047) return a / b;
+    return ofBits(sign | (uint64_t(be) << 52) | (mant & kFrac));
+}
+
+/// sqrt(x), x > 0 normal, correctly rounded: integer square root (two bits
+/// per step) of the mantissa shifted left by 54, with guard and sticky bit.
+double sqrtD(double x) {
+    const uint64_t u = bitsOf(x);
+    const int ex = int((u >> 52) & 0x7ffUL);
+    if (ex == 0 || ex == 2047 || (u >> 63) != 0UL) return sqrt(x);   // not met here
+    uint64_t m = (u & kFrac) | kHidden;
+    int E = ex - 1075;   // x = m 2^E
+    if ((E & 1) != 0) {
+        m <<= 1;
+        E -= 1;
+    }
+    uint64_t root = 0UL, rem = 0UL;
+    for (int i = 0; i < 54; ++i) {
+        const int sh = 52 - 2 * i;
+        const uint64_t two = sh >= 0 ? (m >> uint(sh)) & 3UL : 0UL;
+        rem = (rem << 2) | two;
+        const uint64_t trial = (root << 2) | 1UL;
+        if (rem >= trial) {
+            rem -= trial;
+            root = (root << 1) | 1UL;
+        } else {
+            root <<= 1;
+        }
+    }
+    uint64_t mant = root >> 1;
+    int be = 1023 + 52 + (E - 54) / 2 + 1;
+    if ((root & 1UL) != 0UL && (rem != 0UL || (mant & 1UL) != 0UL)) mant += 1UL;
+    if (mant == (kHidden << 1)) {
+        mant >>= 1;
+        be += 1;
+    }
+    return ofBits((uint64_t(be) << 52) | (mant & kFrac));
+}
+
+/// float(d), round to nearest even, with integer steps (normal range; the
+/// rest through the conversion instruction).
+float toFloat(double d) {
+    const uint64_t u = bitsOf(d);
+    const uint sign = uint(u >> 32) & 0x80000000u;
+    const int ed = int((u >> 52) & 0x7ffUL);
+    if (ed == 0 && (u & kFrac) == 0UL) return uintBitsToFloat(sign);
+    const int ef = ed - 1023 + 127;
+    if (ed == 2047 || ef < 1 || ef > 254) return float(d);
+    const uint64_t fr = u & kFrac;
+    uint keep = uint(fr >> 29);
+    const uint rest = uint(fr & 0x1fffffffUL);
+    uint bits = (uint(ef) << 23) + keep;
+    if (rest > 0x10000000u || (rest == 0x10000000u && (keep & 1u) != 0u)) bits += 1u;   // may carry into the exponent
+    if (bits >= 0x7f800000u) return float(d);
+    return uintBitsToFloat(sign | bits);
+}
+
+/// The 8 lanes of each channel: mode 0 sums, mode 1 squares around meanG.
+void lanePass(uint mode, uint base, uint P) {
+    for (uint idx = gl_LocalInvocationID.x; idx < pc.c * 8u; idx += 256u) {
+        const uint c = idx / 8u, l = idx % 8u;
+        const uint at = c * pc.P + base;
+        precise double s = 0.0LF;
+        if (mode == 0u) {
+            for (uint i = l; i < P; i += 8u) s = s + f2d(x[at + i]);
+        } else {
+            const double centre = meanG[c / pc.per];
+            for (uint i = l; i < P; i += 8u) {
+                precise double d = f2d(x[at + i]) - centre;
+                s = s + d * d;
+            }
+        }
+        lanes[idx] = s;
+    }
+}
+
+/// Group g: the lanes of its channels summed in order.
+double groupSum(uint g) {
+    precise double s = 0.0LF;
+    for (uint c = g * pc.per; c < (g + 1u) * pc.per; ++c) {
+        precise double part = 0.0LF;
+        for (uint k = 0u; k < 8u; ++k) part = part + lanes[c * 8u + k];
+        s = s + part;
+    }
+    return s;
+}
+
+void main() {
+    const uint wi = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    const uvec3 wn = winAt(pc.lvl, wi);
+    const uint P = wn.y * wn.z;
+    const double n = double(uint64_t(pc.per) * uint64_t(P));   // per * P, exact (integer below 2^53)
+    lanePass(0u, wn.x, P);
+    barrier();
+    if (t < 8u) meanG[t] = divD(groupSum(t), n);
+    barrier();
+    lanePass(1u, wn.x, P);
+    barrier();
+    if (t < 8u) {
+        const uint g = t;
+        precise double v = divD(groupSum(g), n) + ofBits(0x3ee4f8b588e368f1UL);   // + 1e-5
+        const double inv = divD(1.0LF, sqrtD(v));
+        const float mf = toFloat(meanG[g]), invf = toFloat(inv);
+        for (uint c = g * pc.per; c < (g + 1u) * pc.per; ++c) {
+            precise float sc = invf * gamma[c];
+            nm[3u * (wi * pc.c + c)] = mf;
+            nm[3u * (wi * pc.c + c) + 1u] = sc;
+            nm[3u * (wi * pc.c + c) + 2u] = beta[c];
+        }
+    }
+}

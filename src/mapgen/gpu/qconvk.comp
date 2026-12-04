@@ -14,24 +14,27 @@ layout(std430, binding = 2) readonly buffer W { uint wq[]; };
 layout(std430, binding = 3) readonly buffer SW { float sw[]; };
 layout(std430, binding = 4) readonly buffer B { float bias[]; };
 layout(std430, binding = 5) writeonly buffer O { float o[]; };
-layout(push_constant) uniform PC { uint H, W, cin, k; float sxv; uint cout; } pc;
+layout(push_constant) uniform PC { uint P, unused, cin, k; float sxv; uint cout; } pc;   // level 0, P of all windows
 
 const uint CO = 16u;
 
 void main() {
-    const uint P = pc.H * pc.W, p = gl_GlobalInvocationID.x, co0 = gl_WorkGroupID.y * CO;
+    const uint P = pc.P, p = gl_GlobalInvocationID.x, co0 = gl_WorkGroupID.y * CO;
     const uint kk = pc.k * pc.k, cw = pc.cin / 4u, per = kk * cw, nco = min(CO, pc.cout - co0);
     if (p >= P) return;
-    const int y = int(p / pc.W), x = int(p % pc.W), pad = int(pc.k / 2u), k = int(pc.k);
+    const uint wi = winOf(0u, p);
+    const uvec3 wn = winAt(0u, wi);
+    const uint H = wn.y, Wd = wn.z, lp = p - wn.x;
+    const int y = int(lp / Wd), x = int(lp % Wd), pad = int(pc.k / 2u), k = int(pc.k);
     int acc[CO];
     [[unroll]] for (uint r = 0u; r < CO; ++r) acc[r] = 0;
     for (int ky = 0; ky < k; ++ky) {
         const int yy = y + ky - pad;
-        if (yy < 0 || yy >= int(pc.H)) continue;
+        if (yy < 0 || yy >= int(H)) continue;
         for (int kx = 0; kx < k; ++kx) {
             const int xx = x + kx - pad;
-            if (xx < 0 || xx >= int(pc.W)) continue;
-            const uint tap = uint(ky * k + kx), at = uint(yy) * pc.W + uint(xx);
+            if (xx < 0 || xx >= int(Wd)) continue;
+            const uint tap = uint(ky * k + kx), at = wn.x + uint(yy) * Wd + uint(xx);
             for (uint c = 0u; c < cw; ++c) {
                 const uint a = q[c * P + at];
                 [[unroll]] for (uint r = 0u; r < CO; ++r)
@@ -41,7 +44,7 @@ void main() {
     }
     for (uint r = 0u; r < nco; ++r) {
         const uint co = co0 + r;
-        precise float v = (float(acc[r]) * sw[co]) * sx[0] + bias[co];
+        precise float v = (float(acc[r]) * sw[co]) * sx[2u * wi] + bias[co];
         o[co * P + p] = v;
     }
 }

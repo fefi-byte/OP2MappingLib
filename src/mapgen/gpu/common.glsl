@@ -141,3 +141,21 @@ float geluOne(float x) {
     precise float g = 0.5 * x * (1.0 + erf);
     return g;
 }
+
+// ---- windows (oml#19): a tensor holds n windows side by side in each
+// channel plane, window i of level l (l halvings) at cells [off, off + H * W).
+// wt[0] = n, then per level and window (off, H, W). One window = the plain
+// tensor. Bound to every kernel (gpu.cpp sets it). ----
+layout(std430, binding = 7) readonly buffer WinTab { uint wt[]; };
+uint winN() { return wt[0]; }
+uvec3 winAt(uint lvl, uint i) {
+    const uint b = 1u + (lvl * wt[0] + i) * 3u;
+    return uvec3(wt[b], wt[b + 1u], wt[b + 2u]);
+}
+/// The window holding cell p of level lvl (n is small: a linear search).
+uint winOf(uint lvl, uint p) {
+    const uint n = wt[0], b = 1u + lvl * n * 3u;
+    uint i = 0u;
+    while (i + 1u < n && p >= wt[b + (i + 1u) * 3u]) ++i;
+    return i;
+}

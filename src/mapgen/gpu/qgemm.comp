@@ -17,7 +17,10 @@ layout(std430, binding = 4) readonly buffer B { float bias[]; };
 layout(std430, binding = 5) buffer O { float o[]; };
 layout(push_constant) uniform PC { uint P, jn, epi, sxConst; float sxv; uint cout; } pc;
 
-const uint CO = 16u;
+#ifndef OM_CO
+#define OM_CO 16u
+#endif
+const uint CO = OM_CO;   // outputs per thread (qgemm4: 4, for small tensors)
 
 void main() {
     const uint p = gl_GlobalInvocationID.x, co0 = gl_WorkGroupID.y * CO;

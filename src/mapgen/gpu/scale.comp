@@ -10,11 +10,12 @@ layout(std430, binding = 1) writeonly buffer S { float sc[]; };
 layout(push_constant) uniform PC { uint c; } pc;
 
 void main() {
+    const uint wi = gl_WorkGroupID.x;
     float m = 0.0;
     for (uint i = 0u; i < pc.c; ++i) {
-        const float v = mx[i];
+        const float v = mx[wi * pc.c + i];
         m = v > m ? v : m;
     }
-    sc[0] = m > 0.0 ? divRN(m, 127.0) : 0.0;
-    sc[1] = m > 0.0 ? divRN(127.0, m) : 0.0;
+    sc[2u * wi] = m > 0.0 ? divRN(m, 127.0) : 0.0;
+    sc[2u * wi + 1u] = m > 0.0 ? divRN(127.0, m) : 0.0;
 }

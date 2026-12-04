@@ -5,12 +5,13 @@
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer X { float x[]; };
 layout(std430, binding = 4) readonly buffer N { float nm[]; };
-layout(push_constant) uniform PC { uint P; } pc;
+layout(push_constant) uniform PC { uint P, lvl, C; } pc;   // P of all windows
 
 void main() {
     const uint p = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
     if (p >= pc.P) return;
     const uint i = c * pc.P + p;
-    precise float f = (x[i] - nm[3u * c]) * nm[3u * c + 1u] + nm[3u * c + 2u];
+    const uint ni = 3u * (winOf(pc.lvl, p) * pc.C + c);
+    precise float f = (x[i] - nm[ni]) * nm[ni + 1u] + nm[ni + 2u];
     x[i] = f;
 }

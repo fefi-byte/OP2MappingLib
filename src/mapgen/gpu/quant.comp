@@ -9,13 +9,15 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) writeonly buffer Q { uint q[]; };
 layout(std430, binding = 2) writeonly buffer S { float sx[]; };
-layout(push_constant) uniform PC { uint P, jn, mode, k, inW, outW, inPlane; } pc;
+layout(push_constant) uniform PC { uint P, jn, mode, k, lvl, inPlane; } pc;   // lvl: of the input
 
 float val(uint j, uint p) {
     if (pc.mode == 0u) return x[j * pc.P + p];
     const uint kk = pc.k * pc.k, c = j / kk, ky = (j / pc.k) % pc.k, kx = j % pc.k;
-    const uint oy = p / pc.outW, ox = p % pc.outW;
-    return x[c * pc.inPlane + (oy * pc.k + ky) * pc.inW + ox * pc.k + kx];
+    const uint wi = winOf(pc.lvl + 1u, p);
+    const uvec3 o = winAt(pc.lvl + 1u, wi), i = winAt(pc.lvl, wi);
+    const uint op = p - o.x, oy = op / o.z, ox = op % o.z;
+    return x[c * pc.inPlane + i.x + (oy * pc.k + ky) * i.z + ox * pc.k + kx];
 }
 
 void main() {

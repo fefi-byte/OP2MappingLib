@@ -13,7 +13,7 @@ void main() {
     const uint p = gl_GlobalInvocationID.x;
     if (p >= pc.P) return;
     const uint words = (pc.c + 3u) / 4u;
-    const float inv = sc[1];
+    const float inv = sc[2u * winOf(0u, p) + 1u];
     for (uint w = 0u; w < words; ++w) {
         uint u = 0u;
         for (uint e = 0u; e < 4u; ++e) {

@@ -5,12 +5,14 @@
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer I { float into[]; };
 layout(std430, binding = 1) readonly buffer S { float s[]; };
-layout(push_constant) uniform PC { uint H, W, sH, sW; } pc;
+layout(push_constant) uniform PC { uint P, sP, lvl; } pc;   // P, sP of all windows; lvl of into
 
 void main() {
-    const uint P = pc.H * pc.W, p = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    const uint P = pc.P, p = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
     if (p >= P) return;
-    const uint y = p / pc.W, x = p % pc.W;
-    precise float t = into[c * P + p] + s[c * pc.sH * pc.sW + (y / 2u) * pc.sW + x / 2u];
+    const uint wi = winOf(pc.lvl, p);
+    const uvec3 wn = winAt(pc.lvl, wi), sn = winAt(pc.lvl + 1u, wi);
+    const uint lp = p - wn.x, y = lp / wn.z, x = lp % wn.z;
+    precise float t = into[c * P + p] + s[c * pc.sP + sn.x + (y / 2u) * sn.z + x / 2u];
     into[c * P + p] = t;
 }

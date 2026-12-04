@@ -12,7 +12,7 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer M { double mean[]; };
 layout(std430, binding = 2) writeonly buffer L { double lanes[]; };
-layout(push_constant) uniform PC { uint P, c, per, mode; } pc;
+layout(push_constant) uniform PC { uint P, c, per, mode, lvl; } pc;   // P of all windows
 
 /// double(f), exactly, with integer steps only (a float -> double conversion
 /// is a slow fp64 instruction on most GPUs). Denormals are normalised.
@@ -34,14 +34,16 @@ const uint BLK = 1024u;
 shared float blk[BLK];
 
 void main() {
-    const uint c = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
-    const double centre = pc.mode == 0u ? 0.0LF : mean[c / pc.per];
+    const uint c = gl_WorkGroupID.x, wi = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    const uvec3 wn = winAt(pc.lvl, wi);
+    const uint P = wn.y * wn.z, base = c * pc.P + wn.x;
+    const double centre = pc.mode == 0u ? 0.0LF : mean[wi * 8u + c / pc.per];
     precise double s = 0.0LF;
-    for (uint b0 = 0u; b0 < pc.P; b0 += BLK) {
-        for (uint i = t; i < BLK; i += 256u) blk[i] = b0 + i < pc.P ? x[c * pc.P + b0 + i] : 0.0;
+    for (uint b0 = 0u; b0 < P; b0 += BLK) {
+        for (uint i = t; i < BLK; i += 256u) blk[i] = b0 + i < P ? x[base + b0 + i] : 0.0;
         barrier();
         if (t < 8u) {
-            const uint n = min(BLK, pc.P - b0);
+            const uint n = min(BLK, P - b0);
             uint i = t;
             for (; i + 120u < n; i += 128u) {   // 16 values of the lane at once: the loads overlap
                 float v[16];
@@ -63,5 +65,5 @@ void main() {
         }
         barrier();
     }
-    if (t < 8u) lanes[c * 8u + t] = s;
+    if (t < 8u) lanes[(wi * pc.c + c) * 8u + t] = s;
 }

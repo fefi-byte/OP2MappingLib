@@ -18,5 +18,11 @@ for n in qgemm qconvk; do
     glslangValidator -V --target-env vulkan1.1 -DOM_DOT=1 --vn "spv_${n}_dot" -o "$tmp/${n}_dot.h" "$n.comp" > /dev/null
     grep -v '#pragma once' "$tmp/${n}_dot.h" | sed -e 's/^ *const uint32_t/const uint32_t/' >> "$tmp/all"
 done
+# qgemm with 4 outputs per thread (small tensors: more threads, shorter chains).
+for d in "" _dot; do
+    def=""; [ -n "$d" ] && def="-DOM_DOT=1"
+    glslangValidator -V --target-env vulkan1.1 $def -DOM_CO=4u --vn "spv_qgemm4$d" -o "$tmp/qgemm4$d.h" qgemm.comp > /dev/null
+    grep -v '#pragma once' "$tmp/qgemm4$d.h" | sed -e 's/^ *const uint32_t/const uint32_t/' >> "$tmp/all"
+done
 mv "$tmp/all" "$out"
 echo "$out: $(ls *.comp | wc -l) shaders"
