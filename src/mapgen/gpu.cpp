@@ -64,6 +64,7 @@ namespace {
     X(vkCmdPushConstants)            \
     X(vkCmdPushDescriptorSetKHR)     \
     X(vkCmdDispatch)                 \
+    X(vkCmdCopyBuffer)               \
     X(vkCmdPipelineBarrier)          \
     X(vkQueueSubmit)                 \
     X(vkCreateFence)                 \
@@ -81,7 +82,7 @@ enum Kernel { kQuant, kQuantG, kChMax, kQGemm, kQConvK, kGStats, kNormDw, kNormA
 
 class Ctx {
 public:
-    bool ok = false, dot = false, integrated = false, cached = false, int64 = false;
+    bool ok = false, dot = false, integrated = false, cached = false, int64 = false, devMem = false;
     std::string name;
     size_t held = 0, peak = 0;
 
@@ -91,51 +92,58 @@ public:
             ok = true;
             if (std::getenv("OM_MAPGEN_GPU"))
                 std::fprintf(stderr, "op2maplib gpu: %s%s%s\n", name.c_str(), dot ? ", int8 dot" : "",
-                             cached ? ", cached memory" : "");
+                             cached ? ", cached memory" : devMem ? ", device memory" : "");
         } catch (const std::exception& e) {
             if (std::getenv("OM_MAPGEN_GPU")) std::fprintf(stderr, "op2maplib gpu: not used (%s)\n", e.what());
         }
     }
 
-    // ---- buffers: all host-visible and mapped (on n5 the memory is shared
-    // anyway; a discrete GPU wants device memory with copies: step 3) ----
-    Buf* get(size_t bytes) {
-        bytes = bytes < 4096 ? 4096 : (bytes + 65535) / 65536 * 65536;
-        auto& fl = free_[bytes];
-        if (!fl.empty()) {
-            Buf* b = fl.back();
-            fl.pop_back();
-            return b;
-        }
-        auto* b = new Buf;
-        b->size = bytes;
-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = bytes;
-        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        check(vkCreateBuffer(dev_, &bi, nullptr, &b->b), "buffer");
-        VkMemoryRequirements mr;
-        vkGetBufferMemoryRequirements(dev_, b->b, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = memType_;
-        check(vkAllocateMemory(dev_, &ai, nullptr, &b->m), "memory");
-        check(vkBindBufferMemory(dev_, b->b, b->m, 0), "bind");
-        check(vkMapMemory(dev_, b->m, 0, VK_WHOLE_SIZE, 0, &b->p), "map");
-        held += mr.size;
-        peak = held > peak ? held : peak;
-        return b;
-    }
+    // ---- buffers. Integrated GPU (memory shared with the CPU, n5): all
+    // host-visible and mapped, host-cached. Discrete GPU: tensors in device
+    // memory, data in and out through staging buffers and copies in the
+    // command stream (devMem). ----
+    Buf* get(size_t bytes) { return make(bytes, false); }
     void put(Buf* b) {
         if (b) free_[b->size].push_back(b);
     }
-    /// A buffer with `data` in it. Runs the recorded commands first: a pooled
-    /// buffer may still be read by one of them.
+    /// Writes `bytes` of `data` to the start of b. Mapped: runs the recorded
+    /// commands first (a pooled buffer may still be read by one of them).
+    /// Device memory: a staging buffer and a copy in the command stream.
+    void write(Buf* b, const void* data, size_t bytes) {
+        if (b->p) {
+            flush();
+            std::memcpy(b->p, data, bytes);
+            return;
+        }
+        Buf* st = make(bytes, true);
+        std::memcpy(st->p, data, bytes);
+        begin();
+        const VkBufferCopy cp{0, 0, bytes};
+        vkCmdCopyBuffer(cb_, st->b, b->b, 1, &cp);
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        staged_.push_back(st);   // back to its pool after the next flush
+    }
+    /// A buffer with `data` in it.
     Buf* upload(const void* data, size_t bytes) {
-        flush();
         Buf* b = get(bytes);
-        std::memcpy(b->p, data, bytes);
+        write(b, data, bytes);
         return b;
+    }
+    /// Reads `bytes` from the start of b, after running the recorded commands.
+    void read(const Buf* b, void* out, size_t bytes) {
+        if (b->p) {
+            flush();
+            std::memcpy(out, b->p, bytes);
+            return;
+        }
+        Buf* st = make(bytes, true);
+        begin();
+        const VkBufferCopy cp{0, 0, bytes};
+        vkCmdCopyBuffer(cb_, b->b, st->b, 1, &cp);
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        flush();
+        std::memcpy(out, st->p, bytes);
+        stageFree_[st->size].push_back(st);
     }
 
     // ---- commands: recorded into one command buffer, run by flush() ----
@@ -161,12 +169,7 @@ public:
         vkCmdPushDescriptorSetKHR(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 6, wr);
         if (pcBytes) vkCmdPushConstants(cb_, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, pcBytes, pc);
         vkCmdDispatch(cb_, gx, gy, 1);
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cb_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0,
-                             nullptr);
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
         ++dispatches;
         if (prof()) {   // OM_MAPGEN_GPU_PROF: each kernel on its own, wall time per kind (measuring only)
             const auto t0 = std::chrono::steady_clock::now();
@@ -193,12 +196,54 @@ public:
         check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, uint64_t(60) * 1000000000ull), "wait");
         check(vkResetFences(dev_, 1, &fence_), "reset fence");
         ++flushes;
+        for (Buf* st : staged_) stageFree_[st->size].push_back(st);
+        staged_.clear();
     }
     long dispatches = 0, flushes = 0;
 
 private:
     static void check(VkResult r, const char* what) {
         if (r != VK_SUCCESS) throw std::runtime_error(std::string(what) + " failed (" + std::to_string(int(r)) + ")");
+    }
+    /// Everything before (stage `src`, writes `acc`) is done and visible
+    /// before anything after: shaders, copies, the host.
+    void barrier(VkPipelineStageFlags src, VkAccessFlags acc) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = acc;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb_, src,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    /// A buffer from the pool: tensors (stage = false: device memory with
+    /// devMem, else mapped) or staging (mapped, host-visible).
+    Buf* make(size_t bytes, bool stage) {
+        bytes = bytes < 4096 ? 4096 : (bytes + 65535) / 65536 * 65536;
+        auto& fl = (stage ? stageFree_ : free_)[bytes];
+        if (!fl.empty()) {
+            Buf* b = fl.back();
+            fl.pop_back();
+            return b;
+        }
+        auto* b = new Buf;
+        b->size = bytes;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(vkCreateBuffer(dev_, &bi, nullptr, &b->b), "buffer");
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(dev_, b->b, &mr);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = devMem && !stage ? devType_ : memType_;
+        check(vkAllocateMemory(dev_, &ai, nullptr, &b->m), "memory");
+        check(vkBindBufferMemory(dev_, b->b, b->m, 0), "bind");
+        if (!devMem || stage) check(vkMapMemory(dev_, b->m, 0, VK_WHOLE_SIZE, 0, &b->p), "map");
+        held += mr.size;
+        peak = held > peak ? held : peak;
+        return b;
     }
     void begin() {
         if (recording_) return;
@@ -336,11 +381,24 @@ private:
         }
         // Integrated GPU (memory shared with the CPU, n5): host-cached memory, so
         // that the CPU reads tensors fast (GroupNorm statistics, see normParams).
-        // OM_MAPGEN_GPU_MEM=dev/cached overrides (measuring).
+        // Discrete GPU: tensors in device memory (devMem), host-cached staging.
+        // OM_MAPGEN_GPU_MEM = cached / host (host-visible, as before) / dev overrides (measuring).
         const char* memEnv = std::getenv("OM_MAPGEN_GPU_MEM");
         integrated = p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         cached = memEnv ? std::strcmp(memEnv, "cached") == 0 : integrated;
-        if (cached)
+        devMem = memEnv ? std::strcmp(memEnv, "dev") == 0 : !integrated;
+        if (devMem) {
+            int dt = -1;
+            for (uint32_t i = 0; i < mp.memoryTypeCount && dt < 0; ++i)
+                if ((mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                    !(mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+                    dt = int(i);
+            for (uint32_t i = 0; i < mp.memoryTypeCount && dt < 0; ++i)
+                if (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) dt = int(i);
+            if (dt < 0) devMem = false;
+            else devType_ = uint32_t(dt);
+        }
+        if (cached || devMem)
             for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
                 if ((mp.memoryTypes[i].propertyFlags & (need | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
                     (need | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
@@ -416,7 +474,7 @@ private:
     VkPhysicalDevice pd_ = VK_NULL_HANDLE;
     VkDevice dev_ = VK_NULL_HANDLE;
     VkQueue q_ = VK_NULL_HANDLE;
-    uint32_t memType_ = 0;
+    uint32_t memType_ = 0, devType_ = 0;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_[kKernels] = {};
@@ -425,7 +483,8 @@ private:
     VkFence fence_ = VK_NULL_HANDLE;
     bool recording_ = false;
     Buf* dummy_ = nullptr;
-    std::map<size_t, std::vector<Buf*>> free_;
+    std::map<size_t, std::vector<Buf*>> free_, stageFree_;
+    std::vector<Buf*> staged_;   ///< staging buffers of recorded copies
 };
 
 // The context lives for the whole process (the driver keeps it anyway); one
@@ -475,9 +534,8 @@ struct T {
 
 /// A tensor holding `data` (c x h x w floats).
 T upT(const float* data, int c, int h, int w) {
-    ctx().flush();   // a pooled buffer may still be read by a recorded command
     T t(c, h, w);
-    std::memcpy(t.b->p, data, size_t(c) * h * w * sizeof(float));
+    ctx().write(t.b, data, size_t(c) * h * w * sizeof(float));
     return t;
 }
 
@@ -593,7 +651,7 @@ B normParams(const T& x, const float* gamma, const float* beta) {
         if (e && std::strcmp(e, "cpu") == 0) return size_t(0);
         if (e && std::strcmp(e, "gpu") == 0) return SIZE_MAX;
         if (e && *e) return size_t(std::strtoull(e, nullptr, 10));
-        return g.cached ? size_t(16384) : SIZE_MAX;
+        return g.cached && !g.devMem ? size_t(16384) : SIZE_MAX;
     }();
     if (g.int64 && P < cpuFrom) {
         B lanes(g.get(size_t(x.c) * 8 * sizeof(double))), meanBuf(g.get(8 * sizeof(double))),
@@ -608,7 +666,7 @@ B normParams(const T& x, const float* gamma, const float* beta) {
         }
         return nm;
     }
-    if (P >= cpuFrom && cpuPool) {
+    if (P >= cpuFrom && cpuPool && x.b->p) {
         g.flush();
         const auto t0 = std::chrono::steady_clock::now();
         groupStatsOf(static_cast<const float*>(x.b->p), x.c, P, *cpuPool, mean, inv);
@@ -626,8 +684,9 @@ B normParams(const T& x, const float* gamma, const float* beta) {
     auto pass = [&](uint32_t mode, Buf* meanBuf, double* out, bool squares) {
         const uint32_t pc[4] = {P, uint32_t(x.c), uint32_t(per), mode};
         g.run(kGStats, {x.b, meanBuf, lanes.b}, pc, sizeof pc, uint32_t(x.c));
-        g.flush();
-        const double* l = static_cast<const double*>(lanes.b->p);
+        std::vector<double> lv(size_t(x.c) * 8);
+        g.read(lanes.b, lv.data(), lv.size() * sizeof(double));
+        const double* l = lv.data();
         for (int c = 0; c < x.c; ++c) {
             double s = 0;
             for (int k = 0; k < 8; ++k) s += l[size_t(c) * 8 + size_t(k)];
@@ -792,11 +851,10 @@ bool sketchRun(const SketchNet& net, int h, int w, const int32_t* wall, const in
         x = T();
         body(hh, net.body);
         T lw = conv1(hh, net.ow), lg = conv1(hh, net.ob);
-        g.flush();
         wallLogits = Act(lw.c, h, w, Act::Uninit{});
         groundLogits = Act(lg.c, h, w, Act::Uninit{});
-        std::memcpy(wallLogits.v.data(), lw.b->p, wallLogits.v.size() * sizeof(float));
-        std::memcpy(groundLogits.v.data(), lg.b->p, groundLogits.v.size() * sizeof(float));
+        g.read(lw.b, wallLogits.v.data(), wallLogits.v.size() * sizeof(float));
+        g.read(lg.b, groundLogits.v.data(), groundLogits.v.size() * sizeof(float));
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "op2maplib gpu: sketch failed (%s), CPU used\n", e.what());
@@ -848,9 +906,8 @@ bool tileFeatures(const TileNet& net, int h, int w, const int32_t* tiles, const 
         T hh = einConv(x, net.ein);
         x = T();
         body(hh, net.body);
-        g.flush();
         out = Act(hh.c, h, w, Act::Uninit{});
-        std::memcpy(out.v.data(), hh.b->p, out.v.size() * sizeof(float));
+        g.read(hh.b, out.v.data(), out.v.size() * sizeof(float));
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "op2maplib gpu: tile network failed (%s), CPU used\n", e.what());
