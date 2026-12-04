@@ -1655,16 +1655,19 @@ void SketchNet::load(const Weights& wt) {
 void SketchNet::run(int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone, Act& wallLogits,
                     Act& groundLogits, Pool& pool) const {
 #ifdef OM_GPU
-    // Prototype (oml#19): with OM_MAPGEN_GPU on the GPU; "check" also on the
-    // CPU, reporting values whose bits differ (the CPU result is kept).
-    if (gpu::mode() != 0 && pool.int8()) {
+    // oml#19: on the GPU where the pool allows it (setting "device"); "check"
+    // (OM_MAPGEN_GPU) and the first run also on the CPU, comparing the bits
+    // (the CPU result is kept; on a difference the GPU is switched off).
+    static std::atomic<bool> tested{false};
+    const int gm = gpu::mode(pool);
+    if (gm != 0 && pool.int8()) {
         Act gw, gg;
         bool ok;
         {
             gen::timing::Scope tm("nn: sketch net on the GPU");
             ok = gpu::sketchRun(*this, h, w, wall, ground, zone, gw, gg, pool);
         }
-        if (ok && gpu::mode() == 1) {
+        if (ok && gm == 1 && tested) {
             wallLogits = std::move(gw);
             groundLogits = std::move(gg);
             return;
@@ -1679,7 +1682,9 @@ void SketchNet::run(int h, int w, const int32_t* wall, const int32_t* ground, co
             };
             cmp(gw, wallLogits);
             cmp(gg, groundLogits);
-            std::fprintf(stderr, "gpu check: sketch %dx%d, %zu of %zu values differ\n", w, h, diff, n);
+            if (gm == 2) std::fprintf(stderr, "gpu check: sketch %dx%d, %zu of %zu values differ\n", w, h, diff, n);
+            gpu::verified("sketch network", diff == 0);
+            tested = true;
             return;
         }
     }
@@ -1737,20 +1742,22 @@ Act TileNet::sketchFeatures(int h, int w, const int32_t* wall, const int32_t* gr
 
 Act TileNet::features(int h, int w, const int32_t* tiles, const Act& posPlanes, const Act& sketch, Pool& pool) const {
 #ifdef OM_GPU
-    // oml#19: with OM_MAPGEN_GPU on the GPU (windows of at least
-    // OM_MAPGEN_GPU_MIN cells); "check" also on the CPU, reporting differing values.
+    // oml#19: on the GPU as SketchNet::run (windows of at least
+    // OM_MAPGEN_GPU_MIN cells, measuring).
     static const size_t minCells = [] {
         const char* e = std::getenv("OM_MAPGEN_GPU_MIN");
         return e && *e ? size_t(std::strtoull(e, nullptr, 10)) : size_t(0);
     }();
-    if (gpu::mode() != 0 && pool.int8() && size_t(h) * w >= minCells) {
+    static std::atomic<bool> tested{false};
+    const int gm = gpu::mode(pool);
+    if (gm != 0 && pool.int8() && size_t(h) * w >= minCells) {
         Act g;
         bool ok;
         {
             gen::timing::Scope tm("nn: tile net on the GPU");
             ok = gpu::tileFeatures(*this, h, w, tiles, posPlanes, sketch, g, pool);
         }
-        if (ok && gpu::mode() == 1) return g;
+        if (ok && gm == 1 && tested) return g;
         if (ok) {
             Act c = featuresCpu(h, w, tiles, posPlanes, sketch, pool);
             size_t diff = 0;
@@ -1758,9 +1765,11 @@ Act TileNet::features(int h, int w, const int32_t* tiles, const Act& posPlanes, 
             static std::atomic<long> calls{0}, bad{0};
             ++calls;
             if (diff) ++bad;
-            if (diff || calls % 500 == 0)
+            if (gm == 2 && (diff || calls % 500 == 0))
                 std::fprintf(stderr, "gpu check: tiles %dx%d, %zu of %zu values differ (calls %ld, differing %ld)\n", w, h,
                              diff, c.v.size(), long(calls), long(bad));
+            gpu::verified("tile network", diff == 0);
+            tested = true;
             return c;
         }
     }

@@ -65,6 +65,10 @@ public:
     /// (quality fast and sketch); otherwise in float (quality good).
     void setInt8(bool on) { int8_ = on; }
     bool int8() const { return int8_; }
+    /// While set, the networks may run on the GPU (builds with OP2MAPLIB_GPU,
+    /// see gpu.hpp); the results are the same.
+    void setGpu(bool on) { gpu_ = on; }
+    bool gpu() const { return gpu_; }
 
     /// Makes the pool serial for jobs below `work` units while in scope.
     struct SerialBelow {
@@ -94,6 +98,7 @@ private:
     std::atomic<bool> stop_{false};
     bool serial_ = false;
     bool int8_ = false;
+    bool gpu_ = false;
 };
 
 // ---------------------------------------------------------------------------

@@ -2,8 +2,12 @@
 // om_mapgen_paint_learned).
 #include "../handles.hpp"
 #include "learned.hpp"
+#ifdef OM_GPU
+#include "gpu.hpp"
+#endif
 #include "timing.hpp"
 
+#include <string>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -37,7 +41,25 @@ OM_API om_mapgen_model* OM_CALL om_mapgen_model_load(const void* data, size_t le
     return nullptr;
 }
 
-OM_API void OM_CALL om_mapgen_model_free(om_mapgen_model* model) { delete model; }
+OM_API void OM_CALL om_mapgen_model_free(om_mapgen_model* model) {
+#ifdef OM_GPU
+    if (model) om::nn::gpu::dropWeights();   // the GPU copies of the weights go by address
+#endif
+    delete model;
+}
+
+OM_API int OM_CALL om_mapgen_gpu_name(char* buf, size_t size) {
+    std::string name;
+#ifdef OM_GPU
+    name = om::nn::gpu::deviceName();
+#endif
+    if (buf && size) {
+        const size_t n = std::min(size - 1, name.size());
+        std::memcpy(buf, name.data(), n);
+        buf[n] = 0;
+    }
+    return name.empty() ? 0 : 1;
+}
 
 }  // extern "C"
 
@@ -94,6 +116,7 @@ om_mapgen_result* runLearned(const om_profile* profile, const om_mapgen_model* m
         bool int8 = quality != OM_LEARNED_GOOD && quality != OM_LEARNED_SKETCH_GOOD;
         if (const char* e = std::getenv("OM_MAPGEN_INT8"); e && *e) int8 = *e != '0';
         pool.setInt8(int8);
+        pool.setGpu(p.device != 1);   // 0 automatic, 2 GPU: where the build and the machine have one
         om::gen::ProgressFn fn;
         if (progress) fn = [&](double f) { return progress(f, user) == 0; };
         om_mapgen_result* r = nullptr;

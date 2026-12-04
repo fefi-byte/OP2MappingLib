@@ -135,6 +135,7 @@ struct Params {
     double cracks = 0.0;            ///< risse: long cracks in rock
     double debris = 0.0;            ///< truemmer: crash sites (wreckage, rubble, burn marks)
     int gradient = 0;               ///< verlauf: 0 off, 1..10 = kGradients
+    int device = 0;                 ///< learned generator: 0 automatic, 1 CPU, 2 GPU (oml#19; same map)
     int gradientGround[2] = {-1, -1};       ///< verlauf_boden at start / end: -1 mix, 0 mud, 1 rock, 2 sand
     double gradientTerrain[2] = {.5, .5};   ///< verlauf_gelaende at start / end: 0 flat .. 1 rugged
 };

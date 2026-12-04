@@ -470,6 +470,12 @@ OM_API void OM_CALL om_mapgen_settings_free(om_mapgen_settings* settings);
  *   gradient_terrain_start (0.5), gradient_terrain_end (0.5)
  *                           terrain at that end: 0 flat .. 0.5 as usual .. 1
  *                           rugged (mountains, uplands and basins move there)
+ *   device (0)              where the networks run: 0 automatic, 1 CPU, 2 GPU.
+ *                           The map is the same either way. The GPU path
+ *                           (Vulkan) exists only in builds with OP2MAPLIB_GPU
+ *                           and only for the int8 networks (fast, sketch); 0
+ *                           and 2 use it there when a GPU passed its checks
+ *                           (om_mapgen_gpu_name), else the CPU
  * Mountains and plateaus are planned on a world 32 cells larger on every side
  * and cut out, so their walls run off the map edge as in the original maps.
  * The seed has its own setter (64 bits do not fit a double exactly).
@@ -590,6 +596,14 @@ typedef int (OM_CALL *om_progress_fn)(double fraction, void* user);
 /** Loads a network file from memory (copied). Returns NULL with a message in err on bad data. */
 OM_API om_mapgen_model* OM_CALL om_mapgen_model_load(const void* data, size_t len, char* err, size_t err_size);
 OM_API void OM_CALL om_mapgen_model_free(om_mapgen_model* model);
+/**
+ * The GPU the learned generator uses (setting "device"): writes its name to
+ * buf (at most size bytes with the terminating 0) and returns 1; returns 0
+ * with "" when there is none (a build without OP2MAPLIB_GPU, no Vulkan, no
+ * suitable device, or the GPU gave other results than the CPU on its first
+ * network run and was switched off). The first call opens the device.
+ */
+OM_API int OM_CALL om_mapgen_gpu_name(char* buf, size_t size);
 
 /**
  * Generates a map with the learned generator. threads: 0 = automatic (half the

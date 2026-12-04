@@ -461,6 +461,7 @@ struct Painter {
                 timing::Mute mute;
                 nn::Pool own(std::max(1, T / live + (i < T % live ? 1 : 0)));
                 own.setInt8(pool.int8());
+                own.setGpu(pool.gpu());
                 for (int j; (j = next.fetch_add(1)) < n;) {
                     const int c = todo[size_t(j)], cx = c % cw, cy = c / cw;
                     const Rect r{std::max(0, cx * S - M), std::max(0, cy * S - M), std::min(w, (cx + 1) * S + M),
@@ -641,6 +642,7 @@ struct Painter {
             timing::Mute mute;
             nn::Pool own(1);
             own.setInt8(pool.int8());
+            own.setGpu(pool.gpu());
             const bool main = std::this_thread::get_id() == caller;
             std::unique_lock<std::mutex> lk(mu);
             for (;;) {

@@ -89,11 +89,11 @@ public:
         try {
             init();
             ok = true;
-            if (mode() != 0)
+            if (std::getenv("OM_MAPGEN_GPU"))
                 std::fprintf(stderr, "op2maplib gpu: %s%s%s\n", name.c_str(), dot ? ", int8 dot" : "",
                              cached ? ", cached memory" : "");
         } catch (const std::exception& e) {
-            if (mode() != 0) std::fprintf(stderr, "op2maplib gpu: not used (%s)\n", e.what());
+            if (std::getenv("OM_MAPGEN_GPU")) std::fprintf(stderr, "op2maplib gpu: not used (%s)\n", e.what());
         }
     }
 
@@ -434,9 +434,11 @@ std::mutex& ctxLock() {
     static std::mutex m;
     return m;
 }
+std::atomic<bool> ctxMade{false};
 Ctx& ctx() {
     static Ctx* c = [] {
         auto* x = new Ctx;
+        ctxMade = true;
         if (Ctx::prof())
             std::atexit([] {
                 static const char* names[kKernels] = {"quant", "quantg", "chmax", "qgemm", "qconvk",
@@ -709,13 +711,30 @@ T einConv(const T& x, const Conv& ein) {
 
 }  // namespace
 
-int mode() {
-    static const int m = [] {
+int mode(const Pool& pool) {
+    static const int env = [] {
         const char* e = std::getenv("OM_MAPGEN_GPU");
-        if (!e || !*e || std::strcmp(e, "0") == 0) return 0;
+        if (!e || !*e) return -1;
+        if (std::strcmp(e, "0") == 0) return 0;
         return std::strcmp(e, "check") == 0 ? 2 : 1;
     }();
-    return m;
+    return env >= 0 ? env : pool.gpu() ? 1 : 0;
+}
+
+void verified(const char* what, bool same) {
+    if (same) return;
+    std::lock_guard<std::mutex> lk(ctxLock());
+    Ctx& g = ctx();
+    if (g.ok) std::fprintf(stderr, "op2maplib gpu: %s differs from the CPU, GPU switched off\n", what);
+    g.ok = false;
+}
+
+void dropWeights() {
+    if (!ctxMade) return;
+    std::lock_guard<std::mutex> lk(ctxLock());
+    ctx().flush();
+    convCache().clear();
+    floatCache().clear();
 }
 
 std::string deviceName() {

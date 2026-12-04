@@ -654,6 +654,26 @@ int main(int argc, char** argv) {
         }
         CHECK(hashes[0] == hashes[1]);
         CHECK(hashes[0] == "bbdc26bed8a9c022");
+        // "device" (oml#19): CPU and GPU (where the build has one) give the same map.
+        {
+            char gpu[256] = "x";
+            const int has = om_mapgen_gpu_name(gpu, sizeof gpu);
+            CHECK((has == 1) == (gpu[0] != 0));
+            CHECK(om_mapgen_get(s, "device") == 0);
+            for (int d = 1; d <= 2 && m; ++d) {
+                CHECK(om_mapgen_set(s, "device", d) == 0 && om_mapgen_get(s, "device") == d);
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_FAST, 3, nullptr, nullptr, err,
+                                                                 sizeof err);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                std::vector<uint16_t> t(64 * 64);
+                om_mapgen_get_tiles(r, t.data(), 64 * 64);
+                CHECK(hashGrid(std::vector<int>(t.begin(), t.end())) == 0xbbdc26bed8a9c022ull);
+                om_mapgen_result_free(r);
+            }
+            om_mapgen_set(s, "device", 0);
+            std::printf("  device: GPU %s\n", has ? gpu : "none");
+        }
         // Quality good keeps the float network (fast and sketch use int8
         // products; tests/vectors/mapgen_learned_good.json), any thread count.
         {

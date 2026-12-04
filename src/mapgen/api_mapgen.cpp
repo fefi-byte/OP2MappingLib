@@ -67,6 +67,7 @@ Field field(Params& p, const char* key) {
     if (k == "cracks") return {&p.cracks};
     if (k == "debris") return {&p.debris};
     if (k == "gradient") return {nullptr, &p.gradient};
+    if (k == "device") return {nullptr, &p.device};
     if (k == "gradient_ground_start") return {nullptr, &p.gradientGround[0]};
     if (k == "gradient_ground_end") return {nullptr, &p.gradientGround[1]};
     if (k == "gradient_terrain_start") return {&p.gradientTerrain[0]};
