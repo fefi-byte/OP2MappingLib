@@ -251,6 +251,8 @@ struct TileNet {
     /// The body's output for an h x w window. `pos` (borderPlanes of the whole
     /// map, reach 12) and `sketch` are cut to the window.
     Act features(int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, Pool& pool) const;
+    /// features on the CPU only (features may use the GPU, see gpu.hpp).
+    Act featuresCpu(int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, Pool& pool) const;
     /// Logits (V per cell) of the cells `idx` (row-major indices into the window).
     void project(const Act& features, const std::vector<int>& idx, std::vector<float>& logits, Pool& pool) const;
     void run(int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, const std::vector<int>& idx,

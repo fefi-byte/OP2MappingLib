@@ -1,0 +1,141 @@
+#version 450
+// GroupNorm statistics, the end (groupStatsOf in net.cpp) on the GPU, so a
+// network runs without waiting for the CPU: per channel the 8 lanes of
+// gstats.comp summed in order, per group the channels in order, then
+// mode 0: mean[g] = s / (per * P);
+// mode 1: inv = 1 / sqrt(s / (per * P) + 1e-5), and the parameters of NormOf
+// per channel: float(mean), float(inv) * gamma, beta.
+// Division and sqrt in double must be correctly rounded, as on the CPU; the
+// GPU's own are not (Vulkan allows some ULP), so both are done here with
+// 64-bit integers (one thread, 8 groups: no speed concern).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer L { double lanes[]; };
+layout(std430, binding = 1) buffer M { double mean[]; };
+layout(std430, binding = 2) readonly buffer G { float gamma[]; };
+layout(std430, binding = 3) readonly buffer Be { float beta[]; };
+layout(std430, binding = 4) writeonly buffer N { float nm[]; };
+layout(push_constant) uniform PC { uint c, per, n, mode; } pc;   // n = per * P
+
+uint64_t bitsOf(double d) {
+    const uvec2 u = unpackDouble2x32(d);
+    return (uint64_t(u.y) << 32) | uint64_t(u.x);
+}
+double ofBits(uint64_t b) { return packDouble2x32(uvec2(uint(b & 0xffffffffUL), uint(b >> 32))); }
+
+const uint64_t kHidden = 1UL << 52, kFrac = (1UL << 52) - 1UL;
+
+/// a / b, b > 0 normal, a finite (normal or zero), correctly rounded (nearest
+/// even): the mantissas divided bit by bit, then rounded with guard and sticky bit.
+double divD(double a, double b) {
+    const uint64_t ua = bitsOf(a), ub = bitsOf(b);
+    const uint64_t sign = ua & (1UL << 63);
+    const int ea = int((ua >> 52) & 0x7ffUL), eb = int((ub >> 52) & 0x7ffUL);
+    if (ea == 0 && (ua & kFrac) == 0UL) return a;   // +-0
+    if (ea == 0 || eb == 0 || ea == 2047 || eb == 2047) return a / b;   // not met here
+    uint64_t ma = (ua & kFrac) | kHidden;
+    const uint64_t mb = (ub & kFrac) | kHidden;
+    int e = ea - eb;
+    if (ma < mb) {
+        ma <<= 1;
+        e -= 1;
+    }
+    uint64_t q = 0UL, r = ma;
+    for (int i = 0; i < 54; ++i) {
+        q <<= 1;
+        if (r >= mb) {
+            r -= mb;
+            q |= 1UL;
+        }
+        r <<= 1;
+    }
+    uint64_t mant = q >> 1;
+    if ((q & 1UL) != 0UL && (r != 0UL || (mant & 1UL) != 0UL)) mant += 1UL;
+    if (mant == (kHidden << 1)) {
+        mant >>= 1;
+        e += 1;
+    }
+    const int be = e + 1023;
+    if (be <= 0 || be >= 2047) return a / b;
+    return ofBits(sign | (uint64_t(be) << 52) | (mant & kFrac));
+}
+
+/// sqrt(x), x > 0 normal, correctly rounded: integer square root (two bits
+/// per step) of the mantissa shifted left by 54, with guard and sticky bit.
+double sqrtD(double x) {
+    const uint64_t u = bitsOf(x);
+    const int ex = int((u >> 52) & 0x7ffUL);
+    if (ex == 0 || ex == 2047 || (u >> 63) != 0UL) return sqrt(x);   // not met here
+    uint64_t m = (u & kFrac) | kHidden;
+    int E = ex - 1075;   // x = m 2^E
+    if ((E & 1) != 0) {
+        m <<= 1;
+        E -= 1;
+    }
+    uint64_t root = 0UL, rem = 0UL;
+    for (int i = 0; i < 54; ++i) {
+        const int sh = 52 - 2 * i;
+        const uint64_t two = sh >= 0 ? (m >> uint(sh)) & 3UL : 0UL;
+        rem = (rem << 2) | two;
+        const uint64_t trial = (root << 2) | 1UL;
+        if (rem >= trial) {
+            rem -= trial;
+            root = (root << 1) | 1UL;
+        } else {
+            root <<= 1;
+        }
+    }
+    uint64_t mant = root >> 1;
+    int be = 1023 + 52 + (E - 54) / 2 + 1;
+    if ((root & 1UL) != 0UL && (rem != 0UL || (mant & 1UL) != 0UL)) mant += 1UL;
+    if (mant == (kHidden << 1)) {
+        mant >>= 1;
+        be += 1;
+    }
+    return ofBits((uint64_t(be) << 52) | (mant & kFrac));
+}
+
+/// float(d), round to nearest even, with integer steps (normal range; the
+/// rest through the conversion instruction).
+float toFloat(double d) {
+    const uint64_t u = bitsOf(d);
+    const uint sign = uint(u >> 32) & 0x80000000u;
+    const int ed = int((u >> 52) & 0x7ffUL);
+    if (ed == 0 && (u & kFrac) == 0UL) return uintBitsToFloat(sign);
+    const int ef = ed - 1023 + 127;
+    if (ed == 2047 || ef < 1 || ef > 254) return float(d);
+    const uint64_t fr = u & kFrac;
+    uint keep = uint(fr >> 29);
+    const uint rest = uint(fr & 0x1fffffffUL);
+    uint bits = (uint(ef) << 23) + keep;
+    if (rest > 0x10000000u || (rest == 0x10000000u && (keep & 1u) != 0u)) bits += 1u;   // may carry into the exponent
+    if (bits >= 0x7f800000u) return float(d);
+    return uintBitsToFloat(sign | bits);
+}
+
+void main() {
+    const double n = double(pc.n);   // exact (integer below 2^53)
+    for (uint g = 0u; g < 8u; ++g) {
+        precise double s = 0.0LF;
+        for (uint c = g * pc.per; c < (g + 1u) * pc.per; ++c) {
+            precise double part = 0.0LF;
+            for (uint k = 0u; k < 8u; ++k) part = part + lanes[c * 8u + k];
+            s = s + part;
+        }
+        if (pc.mode == 0u) {
+            mean[g] = divD(s, n);
+        } else {
+            precise double v = divD(s, n) + ofBits(0x3ee4f8b588e368f1UL);   // + 1e-5
+            const double inv = divD(1.0LF, sqrtD(v));
+            const float mf = toFloat(mean[g]), invf = toFloat(inv);
+            for (uint c = g * pc.per; c < (g + 1u) * pc.per; ++c) {
+                precise float sc = invf * gamma[c];
+                nm[3u * c] = mf;
+                nm[3u * c + 1u] = sc;
+                nm[3u * c + 2u] = beta[c];
+            }
+        }
+    }
+}

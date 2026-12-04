@@ -578,8 +578,9 @@ calls, 1.7 s after (Windows DLL under Wine: 7.2 s -> 1.1 s).
 
 ## GPU (prototype, oml#19)
 
-An optional Vulkan compute path, so far for the sketch network only
-(`SketchNet::run`, int8). Built only with `-DOP2MAPLIB_GPU=ON` (needs the
+An optional Vulkan compute path for the sketch network (`SketchNet::run`)
+and the tile network's body (`TileNet::features`), int8 (quality fast and
+sketch) only; project, softmax and the choices stay on the CPU. Built only with `-DOP2MAPLIB_GPU=ON` (needs the
 Vulkan headers; the loader `libvulkan.so.1` / `vulkan-1.dll` is opened at run
 time, so there is no link dependency). Switched on for now by the
 environment: `OM_MAPGEN_GPU=1` (GPU), `OM_MAPGEN_GPU=check` (GPU and CPU,
@@ -606,10 +607,26 @@ oml#19):
   for denormal or extreme operands);
 - float constants are given as bit patterns of the C++ values;
 - GroupNorm's sums are a serial chain of double additions per lane (fixed
-  order). On an integrated GPU the tensors live in host-cached memory and the
-  CPU computes the statistics with its own code (`groupStatsOf`); otherwise
-  the shader `gstats.comp` (same lanes, same order; slow, fp64 chain).
-  `OM_MAPGEN_GPU_STATS=cpu|gpu`, `OM_MAPGEN_GPU_MEM=cached|dev` override.
+  order): `gstats.comp` (same lanes, same order), then `gfinal.comp` sums the
+  lanes and groups in order and does the double division and square root
+  correctly rounded with 64-bit integers (the GPU's own may be some ULP off;
+  needs `shaderInt64`), and the float conversions likewise. So a network runs
+  without waiting for the CPU. The fp64 chain is slow on large tensors: on an
+  integrated GPU (tensors in host-cached memory) the CPU computes the
+  statistics of tensors from 16384 cells with its own code (`groupStatsOf`).
+  `OM_MAPGEN_GPU_STATS=cpu|gpu|<cells>`, `OM_MAPGEN_GPU_MEM=cached|dev` override;
+- the input scale of the k x k int8 convolution (`m / 127`, `127 / m`) is
+  computed on the GPU too (`scale.comp`, `divRN`).
+
+The GPU does one network at a time. The tile network runs for windows of very
+different sizes: fill's large windows wait for the GPU; a small one (the spots
+of patch and close gaps, which run in parallel, one thread each) runs on the
+CPU while another thread has the GPU - the result is the same either way. One
+GPU call costs some ms whatever its size (n5: ~5 ms for a 20x20 window, about
+140 dispatches; one CPU thread ~12 ms), so 16 CPU threads get through small
+windows faster than the GPU alone. `OM_MAPGEN_GPU_WAIT=<cells>` sets from
+which window size a thread waits (default 4096), `OM_MAPGEN_GPU_MIN=<cells>`
+keeps smaller windows on the CPU (default 0).
 
 Measured on n5 (Radeon 8060S, RADV, Vulkan 1.4; 16 CPU threads; the other
 agent and llama shared the machine): sketch network 1024x512 seed 3, 56 calls
@@ -617,7 +634,14 @@ of 512x256: CPU 4.9 s, GPU 2.7-2.9 s, same sketch hash a23c05cab5c6030a;
 GPU memory peak 238 MB. `OM_MAPGEN_GPU_PROF=1` times each kernel kind (one
 submit per kernel, so the sum is higher than the real run).
 
-Open (step 3): the tile network (the bulk of the painting time), device
+With the tile network (same machine, 1024x512 fast seed 3, 16 threads, hash
+f154e88bbb219e7c both ways): CPU 77.3 s, GPU 57.6 s; fill 25.0 -> 12.9 s,
+sketch network 5.1 -> 2.9 s, walls 6.2 -> 2.9 s, patch 21.8 -> 21.0 s and
+close gaps 11.6 -> 10.2 s (small spots, see above). 256x256: 14.8 -> 10.3 s.
+`OM_MAPGEN_GPU=check` over the test suite and on 192x192 with one thread
+(1500 tile windows on the GPU): no value differs.
+
+Open (step 3): small spots in batches (several windows per dispatch), device
 memory with copies for discrete GPUs, Windows build, an editor setting
 (automatic / CPU / GPU), a start-up self test, weights cached per model
 instead of per pointer.

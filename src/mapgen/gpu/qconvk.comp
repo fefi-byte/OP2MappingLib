@@ -1,5 +1,5 @@
 #version 450
-// k x k, stride 1, same padding, int8 (qconvK): one input scale (sxv); the
+// k x k, stride 1, same padding, int8 (qconvK): one input scale (sx[0], scale.comp); the
 // int sum over (c, ky, kx) of w * q with zeros outside (exact, any order),
 // then (float(acc) * sw) * sxv + b. Weights: wq[(co * k * k + tap) * cw + c / 4],
 // 4 channels per word (cin a multiple of 4). A thread: one pixel x 16 output
@@ -9,6 +9,7 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Q { uint q[]; };
+layout(std430, binding = 1) readonly buffer SX { float sx[]; };
 layout(std430, binding = 2) readonly buffer W { uint wq[]; };
 layout(std430, binding = 3) readonly buffer SW { float sw[]; };
 layout(std430, binding = 4) readonly buffer B { float bias[]; };
@@ -40,7 +41,7 @@ void main() {
     }
     for (uint r = 0u; r < nco; ++r) {
         const uint co = co0 + r;
-        precise float v = (float(acc[r]) * sw[co]) * pc.sxv + bias[co];
+        precise float v = (float(acc[r]) * sw[co]) * sx[0] + bias[co];
         o[co * P + p] = v;
     }
 }

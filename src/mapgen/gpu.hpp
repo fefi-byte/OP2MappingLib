@@ -1,5 +1,6 @@
 // Optional GPU path of the learned generator (Vulkan compute, oml#19), a
-// prototype: only the sketch network (SketchNet::run, int8 mode) so far.
+// prototype: the sketch network (SketchNet::run) and the tile network's body
+// (TileNet::features), int8 mode (quality fast and sketch) only.
 //
 // Built only with the CMake option OP2MAPLIB_GPU (defines OM_GPU). Vulkan is
 // loaded at run time (libvulkan.so.1 / vulkan-1.dll), so the library has no
@@ -33,6 +34,9 @@ int mode();
 /// no usable device or the size is not supported; the caller then uses the CPU.
 bool sketchRun(const SketchNet& net, int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone,
                Act& wallLogits, Act& groundLogits, Pool& pool);
+/// The tile network's body (TileNet::features) on the GPU; false as above.
+bool tileFeatures(const TileNet& net, int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, Act& out,
+                  Pool& pool);
 /// Name of the device in use ("" without one).
 std::string deviceName();
 /// Highest GPU memory held at once (bytes) since start.

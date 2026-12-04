@@ -1736,6 +1736,39 @@ Act TileNet::sketchFeatures(int h, int w, const int32_t* wall, const int32_t* gr
 }
 
 Act TileNet::features(int h, int w, const int32_t* tiles, const Act& posPlanes, const Act& sketch, Pool& pool) const {
+#ifdef OM_GPU
+    // oml#19: with OM_MAPGEN_GPU on the GPU (windows of at least
+    // OM_MAPGEN_GPU_MIN cells); "check" also on the CPU, reporting differing values.
+    static const size_t minCells = [] {
+        const char* e = std::getenv("OM_MAPGEN_GPU_MIN");
+        return e && *e ? size_t(std::strtoull(e, nullptr, 10)) : size_t(0);
+    }();
+    if (gpu::mode() != 0 && pool.int8() && size_t(h) * w >= minCells) {
+        Act g;
+        bool ok;
+        {
+            gen::timing::Scope tm("nn: tile net on the GPU");
+            ok = gpu::tileFeatures(*this, h, w, tiles, posPlanes, sketch, g, pool);
+        }
+        if (ok && gpu::mode() == 1) return g;
+        if (ok) {
+            Act c = featuresCpu(h, w, tiles, posPlanes, sketch, pool);
+            size_t diff = 0;
+            for (size_t i = 0; i < c.v.size(); ++i) diff += std::memcmp(&g.v[i], &c.v[i], 4) != 0;
+            static std::atomic<long> calls{0}, bad{0};
+            ++calls;
+            if (diff) ++bad;
+            if (diff || calls % 500 == 0)
+                std::fprintf(stderr, "gpu check: tiles %dx%d, %zu of %zu values differ (calls %ld, differing %ld)\n", w, h,
+                             diff, c.v.size(), long(calls), long(bad));
+            return c;
+        }
+    }
+#endif
+    return featuresCpu(h, w, tiles, posPlanes, sketch, pool);
+}
+
+Act TileNet::featuresCpu(int h, int w, const int32_t* tiles, const Act& posPlanes, const Act& sketch, Pool& pool) const {
     Pool::SerialBelow small(pool, size_t(h) * w, 256);
     Act x = pos(posPlanes, pool);
     const size_t P = size_t(h) * w;

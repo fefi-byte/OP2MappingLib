@@ -77,11 +77,11 @@ struct Buf {
     size_t size = 0;
 };
 
-enum Kernel { kQuant, kQuantG, kChMax, kQGemm, kQConvK, kGStats, kNormDw, kNormApply, kAddUp2, kEmbed, kKernels };
+enum Kernel { kQuant, kQuantG, kChMax, kQGemm, kQConvK, kGStats, kNormDw, kNormApply, kAddUp2, kEmbed, kEmbedT, kScale, kGFinal, kKernels };
 
 class Ctx {
 public:
-    bool ok = false, dot = false, integrated = false, cached = false;
+    bool ok = false, dot = false, integrated = false, cached = false, int64 = false;
     std::string name;
     size_t held = 0, peak = 0;
 
@@ -263,6 +263,7 @@ private:
         VkPhysicalDeviceFeatures f{};
         vkGetPhysicalDeviceFeatures(pd_, &f);
         if (!f.shaderFloat64) throw std::runtime_error(name + ": no shaderFloat64");
+        int64 = f.shaderInt64;   // GroupNorm statistics on the GPU (gfinal.comp), else on the CPU
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(pd_, nullptr, &ne, nullptr);
         std::vector<VkExtensionProperties> exts(ne);
@@ -295,6 +296,7 @@ private:
         qi.pQueuePriorities = &prio;
         VkPhysicalDeviceFeatures en{};
         en.shaderFloat64 = VK_TRUE;
+        en.shaderInt64 = int64 ? VK_TRUE : VK_FALSE;
         // packed int8 dot product, where the GPU has it (OM_MAPGEN_GPU_DOT=0 turns it off)
         VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dotF{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
@@ -373,8 +375,11 @@ private:
                            {dot ? spv_qconvk_dot : spv_qconvk, dot ? sizeof spv_qconvk_dot : sizeof spv_qconvk},
                            {spv_gstats, sizeof spv_gstats},
                            {spv_normdw, sizeof spv_normdw},       {spv_normapply, sizeof spv_normapply},
-                           {spv_addup2, sizeof spv_addup2},       {spv_embed, sizeof spv_embed}};
+                           {spv_addup2, sizeof spv_addup2},       {spv_embed, sizeof spv_embed},
+                           {spv_embedt, sizeof spv_embedt},       {spv_scale, sizeof spv_scale},
+                           {spv_gfinal, sizeof spv_gfinal}};
         for (int k = 0; k < kKernels; ++k) {
+            if (k == kGFinal && !int64) continue;
             VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             sm.codeSize = spv[k].bytes;
             sm.pCode = spv[k].code;
@@ -435,7 +440,7 @@ Ctx& ctx() {
         if (Ctx::prof())
             std::atexit([] {
                 static const char* names[kKernels] = {"quant", "quantg", "chmax", "qgemm", "qconvk",
-                                                      "gstats", "normdw", "normapply", "addup2", "embed"};
+                                                      "gstats", "normdw", "normapply", "addup2", "embed", "embedt", "scale", "gfinal"};
                 Ctx& g = ctx();
                 for (int k = 0; k < kKernels; ++k)
                     std::fprintf(stderr, "gpu kernel %-10s %8.3f s %7ld x\n", names[k], g.profSec[k], g.profN[k]);
@@ -465,6 +470,14 @@ struct T {
     ~T() { ctx().put(b); }
     uint32_t plane() const { return uint32_t(h) * uint32_t(w); }
 };
+
+/// A tensor holding `data` (c x h x w floats).
+T upT(const float* data, int c, int h, int w) {
+    ctx().flush();   // a pooled buffer may still be read by a recorded command
+    T t(c, h, w);
+    std::memcpy(t.b->p, data, size_t(c) * h * w * sizeof(float));
+    return t;
+}
 
 /// A buffer returned to the pool when dropped.
 struct B {
@@ -546,7 +559,6 @@ T conv1(const T& x, const Conv& cv, int epi = 0, T* into = nullptr) {
     g.run(kQuant, {x.b, q.b, sx.b}, pq, sizeof pq, groups(P));
     T y;
     if (!into) y = T(cv.cout, oh, ow);
-    if (words > 128) throw std::runtime_error("qgemm: more than 512 inputs");
     struct {
         uint32_t P, jn, epi, sxConst;
         float sxv;
@@ -569,12 +581,32 @@ B normParams(const T& x, const float* gamma, const float* beta) {
     const int per = x.c / 8;
     const uint32_t P = x.plane();
     double mean[8], inv[8];
-    // CPU when it can read the GPU memory fast (host-cached), else the shader.
-    static const bool onGpu = [&g] {
+    // Where: on the GPU without waiting (gstats + gfinal) for small tensors
+    // and wherever the CPU cannot read GPU memory fast; on the CPU (its own
+    // code, reading the host-cached memory, n5) for large ones, where the
+    // serial chains of gstats are slow. OM_MAPGEN_GPU_STATS = cpu / gpu /
+    // cells from which the CPU counts (default 16384; measuring).
+    static const size_t cpuFrom = [&g] {
         const char* e = std::getenv("OM_MAPGEN_GPU_STATS");
-        return e ? std::strcmp(e, "gpu") == 0 : !g.cached;
+        if (e && std::strcmp(e, "cpu") == 0) return size_t(0);
+        if (e && std::strcmp(e, "gpu") == 0) return SIZE_MAX;
+        if (e && *e) return size_t(std::strtoull(e, nullptr, 10));
+        return g.cached ? size_t(16384) : SIZE_MAX;
     }();
-    if (!onGpu && cpuPool) {
+    if (g.int64 && P < cpuFrom) {
+        B lanes(g.get(size_t(x.c) * 8 * sizeof(double))), meanBuf(g.get(8 * sizeof(double))),
+            nm(g.get(size_t(x.c) * 3 * 4));
+        Buf* gb = floats(gamma, size_t(x.c));
+        Buf* bb = floats(beta, size_t(x.c));
+        for (uint32_t mode = 0; mode < 2; ++mode) {
+            const uint32_t ps[4] = {P, uint32_t(x.c), uint32_t(per), mode};
+            g.run(kGStats, {x.b, meanBuf.b, lanes.b}, ps, sizeof ps, uint32_t(x.c));
+            const uint32_t pf[4] = {uint32_t(x.c), uint32_t(per), uint32_t(per) * P, mode};
+            g.run(kGFinal, {lanes.b, meanBuf.b, gb, bb, nm.b}, pf, sizeof pf, 1);
+        }
+        return nm;
+    }
+    if (P >= cpuFrom && cpuPool) {
         g.flush();
         const auto t0 = std::chrono::steady_clock::now();
         groupStatsOf(static_cast<const float*>(x.b->p), x.c, P, *cpuPool, mean, inv);
@@ -648,6 +680,33 @@ void body(T& h, const Body& b) {
     ctx().run(kNormApply, {h.b, nullptr, nullptr, nullptr, nm.b}, &P, sizeof P, groups(P), uint32_t(h.c));
 }
 
+/// Whether qconvk.comp takes this k x k convolution (int8, channels in fours).
+bool einOk(const Conv& c) { return c.k > 1 && c.stride == 1 && c.int8 && c.cin % 4 == 0; }
+
+/// k x k, stride 1, int8 with one scale for the whole input (qconvK in net.cpp).
+T einConv(const T& x, const Conv& ein) {
+    Ctx& g = ctx();
+    const uint32_t P = x.plane();
+    const int W = x.c;
+    B mx(g.get(size_t(W) * 4)), sc(g.get(8));
+    g.run(kChMax, {x.b, mx.b}, &P, sizeof P, uint32_t(W));
+    const uint32_t nc = uint32_t(W);
+    g.run(kScale, {mx.b, sc.b}, &nc, sizeof nc, 1);
+    B q(g.get(size_t((W + 3) / 4) * P * 4));
+    const uint32_t pq[2] = {P, uint32_t(W)};
+    g.run(kQuantG, {x.b, q.b, sc.b}, pq, sizeof pq, groups(P));
+    const ConvW& ew = weights(ein);
+    T hh(ein.cout, x.h, x.w);
+    struct {
+        uint32_t H, W, cin, k;
+        float sxv;
+        uint32_t cout;
+    } pk{uint32_t(x.h), uint32_t(x.w), uint32_t(ein.cin), uint32_t(ein.k), 0.f, uint32_t(ein.cout)};
+    g.run(kQConvK, {q.b, sc.b, ew.wq.b, ew.sw.b, ew.bias.b, hh.b}, &pk, sizeof pk, groups(P),
+          (uint32_t(ein.cout) + 15) / 16);
+    return hh;
+}
+
 }  // namespace
 
 int mode() {
@@ -681,17 +740,14 @@ bool sketchRun(const SketchNet& net, int h, int w, const int32_t* wall, const in
         ~PoolScope() { cpuPool = nullptr; }
     } poolScope(&pool);
     if (h % 4 || w % 4 || size_t(h) * w > size_t(65535) * 64) return false;   // body: two halvings; dispatch size
-    if (net.ein.k == 1 || net.ein.stride != 1 || !net.ein.int8 || net.ein.cin % 4 ||
-        net.ein.k * net.ein.k * net.ein.cin / 4 > 160)
-        return false;   // qconvk.comp: channels in fours, weights of 16 rows in shared memory
+    if (!einOk(net.ein)) return false;
     try {
         const uint32_t P = uint32_t(h) * uint32_t(w);
         const int W = net.width;
         T x;
         {
             const Act bp = borderPlanes(h, w, 8.f);
-            T planes(4, h, w);
-            std::memcpy(planes.b->p, bp.v.data(), bp.v.size() * sizeof(float));
+            T planes = upT(bp.v.data(), 4, h, w);
             x = conv1(planes, net.pos);
             g.flush();   // planes is returned to the pool below and could be overwritten by the next upload
         }
@@ -713,31 +769,7 @@ bool sketchRun(const SketchNet& net, int h, int w, const int32_t* wall, const in
         }
         const uint32_t pe[2] = {P, uint32_t(W)};
         g.run(kEmbed, {x.b, idx.b, emb.b}, pe, sizeof pe, groups(P), uint32_t(W));
-        // ein: k x k int8 with one scale for the whole input (qconvK)
-        B mx(g.get(size_t(W) * 4));
-        g.run(kChMax, {x.b, mx.b}, &P, sizeof P, uint32_t(W));
-        g.flush();
-        float m = 0.f;
-        for (int c = 0; c < W; ++c) {
-            const float v = static_cast<const float*>(mx.b->p)[c];
-            m = v > m ? v : m;
-        }
-        const float sx = m > 0.f ? m / 127.f : 0.f, inv = m > 0.f ? 127.f / m : 0.f;
-        B q(g.get(size_t((W + 3) / 4) * P * 4));
-        struct {
-            uint32_t P, c;
-            float inv;
-        } pq{P, uint32_t(W), inv};
-        g.run(kQuantG, {x.b, q.b}, &pq, sizeof pq, groups(P));
-        const ConvW& ew = weights(net.ein);
-        T hh(net.ein.cout, h, w);
-        struct {
-            uint32_t H, W, cin, k;
-            float sxv;
-            uint32_t cout;
-        } pk{uint32_t(h), uint32_t(w), uint32_t(net.ein.cin), uint32_t(net.ein.k), sx, uint32_t(net.ein.cout)};
-        g.run(kQConvK, {q.b, nullptr, ew.wq.b, ew.sw.b, ew.bias.b, hh.b}, &pk, sizeof pk, groups(P),
-              (uint32_t(net.ein.cout) + 15) / 16);
+        T hh = einConv(x, net.ein);
         x = T();
         body(hh, net.body);
         T lw = conv1(hh, net.ow), lg = conv1(hh, net.ob);
@@ -749,6 +781,60 @@ bool sketchRun(const SketchNet& net, int h, int w, const int32_t* wall, const in
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "op2maplib gpu: sketch failed (%s), CPU used\n", e.what());
+        g.ok = false;
+        return false;
+    }
+}
+
+}  // namespace om::nn::gpu
+
+namespace om::nn::gpu {
+
+bool tileFeatures(const TileNet& net, int h, int w, const int32_t* tiles, const Act& posPlanes, const Act& sketch,
+                  Act& out, Pool& pool) {
+    // Large windows (fill) wait for the GPU. A small one (the spots of patch
+    // and close gaps, many in parallel) runs on the CPU while another thread
+    // has the GPU - the same bits either way: one GPU call has a fixed cost
+    // of some ms (n5: ~5 ms for a 20x20 window, one CPU thread ~12 ms), so
+    // 16 threads get through small windows faster than the GPU alone.
+    // OM_MAPGEN_GPU_WAIT = cells from which to wait (default 4096; measuring).
+    static const size_t waitFrom = [] {
+        const char* e = std::getenv("OM_MAPGEN_GPU_WAIT");
+        return e && *e ? size_t(std::strtoull(e, nullptr, 10)) : size_t(4096);
+    }();
+    std::unique_lock<std::mutex> lk(ctxLock(), std::defer_lock);
+    if (size_t(h) * w >= waitFrom) lk.lock();
+    else if (!lk.try_lock()) return false;
+    Ctx& g = ctx();
+    if (!g.ok) return false;
+    if (h % 4 || w % 4 || size_t(h) * w > size_t(65535) * 64 || !einOk(net.ein)) return false;
+    struct PoolScope {
+        explicit PoolScope(Pool* p) { cpuPool = p; }
+        ~PoolScope() { cpuPool = nullptr; }
+    } poolScope(&pool);
+    try {
+        const uint32_t P = uint32_t(h) * uint32_t(w);
+        const int W = net.width;
+        T x;
+        {
+            T planes = upT(posPlanes.v.data(), 4, h, w);
+            T k = upT(sketch.v.data(), W, h, w);
+            B idx(g.upload(tiles, size_t(P) * 4));
+            x = conv1(planes, net.pos);
+            const uint32_t pe[2] = {P, uint32_t(W)};
+            g.run(kEmbedT, {x.b, idx.b, floats(net.emb, size_t(net.vocab + 2) * W), k.b}, pe, sizeof pe, groups(P),
+                  uint32_t(W));
+            g.flush();   // planes, idx and k go back to the pool
+        }
+        T hh = einConv(x, net.ein);
+        x = T();
+        body(hh, net.body);
+        g.flush();
+        out = Act(hh.c, h, w, Act::Uninit{});
+        std::memcpy(out.v.data(), hh.b->p, out.v.size() * sizeof(float));
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "op2maplib gpu: tile network failed (%s), CPU used\n", e.what());
         g.ok = false;
         return false;
     }

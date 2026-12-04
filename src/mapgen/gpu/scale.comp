@@ -1,0 +1,20 @@
+#version 450
+// The input scale of a k x k int8 convolution (qconvK): m = max over the
+// channel maxima of chmax.comp, sc[0] = m / 127 (sx), sc[1] = 127 / m (inv),
+// both 0 for m = 0; on the GPU, so the network need not wait for the CPU.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer M { float mx[]; };
+layout(std430, binding = 1) writeonly buffer S { float sc[]; };
+layout(push_constant) uniform PC { uint c; } pc;
+
+void main() {
+    float m = 0.0;
+    for (uint i = 0u; i < pc.c; ++i) {
+        const float v = mx[i];
+        m = v > m ? v : m;
+    }
+    sc[0] = m > 0.0 ? divRN(m, 127.0) : 0.0;
+    sc[1] = m > 0.0 ? divRN(127.0, m) : 0.0;
+}

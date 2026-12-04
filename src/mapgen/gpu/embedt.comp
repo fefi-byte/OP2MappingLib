@@ -1,0 +1,18 @@
+#version 450
+// Tile network input: d = (emb[tile] + d) + k, k the sketch features (TileNet::features).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer D { float d[]; };
+layout(std430, binding = 1) readonly buffer I { int tiles[]; };
+layout(std430, binding = 2) readonly buffer E { float emb[]; };   // (vocab + 2) x w
+layout(std430, binding = 3) readonly buffer K { float k[]; };     // w x P
+layout(push_constant) uniform PC { uint P, w; } pc;
+
+void main() {
+    const uint p = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    if (p >= pc.P) return;
+    const uint i = c * pc.P + p;
+    precise float t = (emb[uint(tiles[p]) * pc.w + c] + d[i]) + k[i];
+    d[i] = t;
+}
