@@ -73,16 +73,20 @@ Steps (`src/mapgen/learned_sketch.cpp`, `learned_tiles.cpp`, `learned_extra.cpp`
    network likes to skip thin north edges) are repainted with a growing pull
    towards wall tiles. Tiny wall bits are painted over, and building ground
    left inside mountains gets an extra terrace (with the large shape only from
-   `mountain_density` 0.8). Rock and lava rock are finally laid in the brush
-   patterns of the original editors.
+   `mountain_density` 0.8). Unknown pairs left at a cliff tile (they show as
+   a cliff cut off along a tile edge, the pieces offset) are mended last:
+   repainted wider, else the sketch wall is dropped there so the cliff ends
+   properly (see "Cliff seams"). Rock and lava rock are finally laid in the
+   brush patterns of the original editors.
 6. **Finishing**: specks of a foreign ground dissolve, scatter objects are
    thinned to the `details` setting, rocks and craters close the last building
    spots in mountains and gorges (`learned_rocks`). The volcanoes are stamped
    on their sites (single foreign tiles in the frame become the most common
    base tile), then craters, cracks and debris from the game's tile groups
    (profile section `generator.decorations`), each only on its ground and where
-   its seam fits; debris comes as crash sites. Lava-possible zones, spawn
-   points.
+   its seam fits; debris comes as crash sites. Thinning keeps objects that
+   touch a cliff tile (plain ground there would cut the cliff off). Lava-possible
+   zones, spawn points.
 
 Quality levels: *sketch* stops after step 4 (for a quick preview), *fast*
 paints in 6 rounds, *good* in 24 (fewer odd spots, about 1.5x slower).
@@ -113,8 +117,10 @@ independent work and the network never runs over the whole map at once
 - **Repairs** (unknown tile pairs, holes in the sketched walls) go by spot
   as before; once a side is longer than 128 cells the spots run in parallel
   (`forSpots`, since oml#14). A spot reads at most `reach` cells beyond its
-  box (patching: grow + 14, closing gaps: 16) and writes at most its grow
-  (1-4 cells, closing gaps 2). Two spots whose boxes lie more than read +
+  box (patching: grow + 14, closing gaps: 16, mending cliffs: grow + 14) and
+  writes at most its grow (1-4 cells, closing gaps 2, mending cliffs grow + 3:
+  a dropped sketch wall changes the masks within 3 cells and the sketch
+  features within 2). Two spots whose boxes lie more than read +
   write reach apart cannot see each other; nearer ones keep their list
   order: a spot starts as soon as every earlier spot near it is done (a
   dependency graph built over 64-cell buckets). Every spot draws from a
@@ -212,6 +218,44 @@ window instead of the whole map (group norm statistics) makes walls a
 little more broken. The spread between seeds is large: per seed, overlap 24
 gives +0.10 +- 0.11 pieces per 10k cells and +3 +- 2 small pieces against
 one piece.
+
+## Cliff seams (oml#18)
+
+A cliff cut off along a straight tile edge, going on offset, is one tile pair
+that does not fit. Two sources, neither from chunks or threads (the map is
+the same on any thread count, see "Same map everywhere"):
+
+- **Unknown pairs left at a cliff tile.** Patching repaints a spot and keeps
+  it if the spot's box holds no more unknown pairs; where it cannot do better
+  the last one stays, often in the middle of a cliff. Most of them sit where
+  the sketch runs a wall on into another ground (mud into sand): no cliff
+  tiles join two grounds. `mendWalls` repaints each such spot once more (grow
+  3), then drops the sketch wall there (grow 4, 6, 8, as tiny wall bits are
+  dropped) so the cliff ends with its end tiles. A spot is kept only with
+  fewer unknown pairs at cliff tiles and no more unknown pairs. Patching and
+  closing gaps no longer keep a spot that has more of them than before, and
+  thinning keeps the objects at a cliff.
+- **Pairs the training maps hold by a slip.** The network may set any pair
+  of its training maps; 39 cliff pairs there show a clear jump in the tile
+  graphics across the edge (mean RGB step over the 32 pixels of the edge
+  more than 25 above the steps beside it) and occur in no map of the original
+  game. `kBlockedPairs` (src/mapgen/learned_blocked.hpp) takes them out of
+  the painter's pair tables.
+
+Measured (template settings, threads 16; "cuts" = unknown pairs at a cliff
+tile + blocked pairs, the first number before is the unknown pairs; "steps" =
+tile edges at a cliff with a step over 25, per 1000 such edges; the original
+maps have 0-3.4, mostly about 1.7):
+
+| | cuts before | cuts after | steps before | steps after |
+|---|---|---|---|---|
+| 256x128, seeds 1-8, fast | 28 + 133 | 5 | 3.25 | 1.92 |
+| 256x128, seeds 1-4, good | 30 + 60 | 1 | 3.65 | 1.94 |
+| 1024x512, seed 3, fast | 128 + 273 | 17 | 2.92 | 1.71 |
+
+Cost: mending takes about 2.3 s on 1024x512 fast (16 threads), the map
+about 3 s more in all (74.4 -> 77.5 s, three runs each); 256x128 within
+the noise.
 
 ## Using it
 

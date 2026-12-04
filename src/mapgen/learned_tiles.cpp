@@ -4,6 +4,7 @@
 #include "learned.hpp"
 #include "timing.hpp"
 #include "learned_extra.hpp"
+#include "learned_blocked.hpp"
 #include "canvas.hpp"
 
 #include <algorithm>
@@ -125,6 +126,7 @@ struct Painter {
         sketchFeaturesInto(0, 0, w, h);
         if (p.coherence > 0) northBoost = kNorthBoostShape;
         if (p.lavaRock > 0) setupRock(sk, stream(p.seed, 65));
+        blockPairs();
         masks();
     }
 
@@ -153,6 +155,28 @@ struct Painter {
         tRight = &bRight; tLeft = &bLeft; tDown = &bDown; tUp = &bUp;
     }
 
+    /// Takes the pairs of kBlockedPairs out of the tables (oml#18): cliff
+    /// pairs the training maps hold only by a tiling slip.
+    void blockPairs() {
+        if (tRight == &m.right) {
+            bRight = m.right; bLeft = m.left; bDown = m.down; bUp = m.up;
+            tRight = &bRight; tLeft = &bLeft; tDown = &bDown; tUp = &bUp;
+        }
+        const int W = m.words;
+        auto clear = [&](std::vector<uint64_t>& t, int a, int b) { t[size_t(a) * W + size_t(b) / 64] &= ~(uint64_t(1) << (b % 64)); };
+        std::vector<std::vector<int>> of(m.mapCell.size());
+        for (int i = 0; i < V; ++i)
+            if (size_t(m.vocabMapping[size_t(i)]) < of.size()) of[size_t(m.vocabMapping[size_t(i)])].push_back(i);
+        for (const auto& q : kBlockedPairs) {
+            if (size_t(q[1]) >= of.size() || size_t(q[2]) >= of.size()) continue;
+            for (int a : of[size_t(q[1])])
+                for (int b : of[size_t(q[2])]) {
+                    if (q[0]) { clear(bDown, a, b); clear(bUp, b, a); }
+                    else { clear(bRight, a, b); clear(bLeft, b, a); }
+                }
+        }
+    }
+
     bool seenRight(int a, int b) const { return ((*tRight)[size_t(a) * m.words + b / 64] >> (b % 64)) & 1; }
     bool seenDown(int a, int b) const { return ((*tDown)[size_t(a) * m.words + b / 64] >> (b % 64)) & 1; }
 
@@ -176,7 +200,8 @@ struct Painter {
     /// computed in tiles with a margin (each value depends on the sketch
     /// within 2 cells only, and comes out the same on any window), so large
     /// areas need no network pass over all of them at once.
-    void sketchFeaturesInto(int x0, int y0, int x1, int y1) {
+    void sketchFeaturesInto(int x0, int y0, int x1, int y1) { sketchFeaturesInto(x0, y0, x1, y1, pool); }
+    void sketchFeaturesInto(int x0, int y0, int x1, int y1, nn::Pool& pl) {
         constexpr int T = 128, R = 4;
         std::vector<int32_t> a, b;
         for (int ty = y0; ty < y1; ty += T)
@@ -192,8 +217,8 @@ struct Painter {
                         a[size_t(y) * cw + x] = sw.at(cx0 + x, cy0 + y);
                         b[size_t(y) * cw + x] = sb.at(cx0 + x, cy0 + y);
                     }
-                const nn::Act f = m.tiles.sketchFeatures(ch, cw, a.data(), b.data(), pool);
-                pool.run(f.c, [&](int c) {
+                const nn::Act f = m.tiles.sketchFeatures(ch, cw, a.data(), b.data(), pl);
+                pl.run(f.c, [&](int c) {
                     for (int y = ty; y < oy1; ++y)
                         std::memcpy(sketchFeat.ch(c) + size_t(y) * w + tx, f.ch(c) + size_t(y - cy0) * cw + (tx - cx0),
                                     sizeof(float) * size_t(ox1 - tx));
@@ -478,6 +503,43 @@ struct Painter {
         return n;
     }
 
+    /// Unknown pairs with a cliff tile on either side, inside [x0, x1) x [y0, y1):
+    /// they show as a cliff cut off along a tile edge (oml#18).
+    size_t wallWrongCount(const Grid<int32_t>& g, int x0, int y0, int x1, int y1) const {
+        size_t n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const int a = g.at(x, y);
+                if (x + 1 < x1) {
+                    const int b = g.at(x + 1, y);
+                    n += (m.vocabWall[size_t(a)] || m.vocabWall[size_t(b)]) && !seenRight(a, b);
+                }
+                if (y + 1 < y1) {
+                    const int b = g.at(x, y + 1);
+                    n += (m.vocabWall[size_t(a)] || m.vocabWall[size_t(b)]) && !seenDown(a, b);
+                }
+            }
+        return n;
+    }
+
+    /// The cells of those pairs, over the whole map.
+    Mask wallWrong(const Grid<int32_t>& g) const {
+        Mask b(w, h, 0);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const int a = g.at(x, y);
+                if (x + 1 < w) {
+                    const int c = g.at(x + 1, y);
+                    if ((m.vocabWall[size_t(a)] || m.vocabWall[size_t(c)]) && !seenRight(a, c)) b.at(x, y) = b.at(x + 1, y) = 1;
+                }
+                if (y + 1 < h) {
+                    const int c = g.at(x, y + 1);
+                    if ((m.vocabWall[size_t(a)] || m.vocabWall[size_t(c)]) && !seenDown(a, c)) b.at(x, y) = b.at(x, y + 1) = 1;
+                }
+            }
+        return b;
+    }
+
     /// A spot: its cells (row-major, ascending) and their bounding box (inclusive).
     struct Spot {
         std::vector<int> cells;
@@ -627,7 +689,7 @@ struct Painter {
                 const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
                 Rect mr;
                 const Mask mm = grown(z, d, mr);
-                const size_t before = wrongCount(g, x0, y0, x1, y1);
+                const size_t before = wrongCount(g, x0, y0, x1, y1), wallBefore = wallWrongCount(g, x0, y0, x1, y1);
                 std::vector<std::pair<int, int32_t>> saved;
                 for (int y = mr.y0; y < mr.y1; ++y)
                     for (int x = mr.x0; x < mr.x1; ++x)
@@ -641,7 +703,8 @@ struct Painter {
                     return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
                 };
                 fill(g, r, spotRounds, 1.0, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
-                if (wrongCount(g, x0, y0, x1, y1) > before)
+                // kept if no more unknown pairs, and none more of them at a cliff (oml#18)
+                if (wrongCount(g, x0, y0, x1, y1) > before || wallWrongCount(g, x0, y0, x1, y1) > wallBefore)
                     for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
             });
         }
@@ -696,6 +759,7 @@ struct Painter {
                 const int y0 = std::max(z.miny - 8, 0) / 2 * 2, x0 = std::max(z.minx - 8, 0) / 2 * 2;
                 const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
                 const size_t holesBefore = holesCount(g, x0, y0, x1, y1), wrongBefore = wrongCount(g, x0, y0, x1, y1);
+                const size_t wallBefore = wallWrongCount(g, x0, y0, x1, y1);
                 std::vector<std::pair<int, int32_t>> saved;
                 for (int y = mr.y0; y < mr.y1; ++y)
                     for (int x = mr.x0; x < mr.x1; ++x)
@@ -709,11 +773,111 @@ struct Painter {
                     return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
                 };
                 fill(g, r, spotRounds, .9, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
-                if (!(holesCount(g, x0, y0, x1, y1) < holesBefore && wrongCount(g, x0, y0, x1, y1) <= wrongBefore))
+                if (!(holesCount(g, x0, y0, x1, y1) < holesBefore && wrongCount(g, x0, y0, x1, y1) <= wrongBefore &&
+                      wallWrongCount(g, x0, y0, x1, y1) <= wallBefore))
                     for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
             });
             force = 1.0;
         }
+    }
+
+    /// Klippennaehte (oml#18): an unknown pair at a cliff tile shows as a cliff
+    /// cut off along a tile edge, the pieces offset. patch leaves some, mostly
+    /// where the sketch runs a wall on into another ground and no cliff tiles
+    /// join the two. Each such spot is repainted three times, wider each time;
+    /// then up to four times more with the sketch wall dropped there (grown
+    /// by 2, 4, 6, 8), so the cliff ends with its end tiles instead. A spot is
+    /// kept only with fewer such pairs and no more unknown pairs in its box,
+    /// else its tiles and sketch go back. Dropping changes the sketch, its
+    /// masks and features only within 3 cells of the spot, so the spots run
+    /// in parallel as in patch (forSpots).
+    void mendWalls(Grid<int32_t>& g, Rng& rng) {
+        constexpr int kGrow[] = {3, 4, 6, 8};   // round 0 repaints, the others drop the sketch wall
+        for (int k = 0; k < 4; ++k) {
+            const Mask b = wallWrong(g);
+            if (!b.any()) break;
+            check();
+            const bool drop = k > 0;
+            const int d = kGrow[k];
+            std::vector<Spot> spots;
+            { timing::Scope tm("spots: find"); spots = spotsOf(b); }
+            // Reads: the box +-9, the network window (d + rim + 3), the sketch
+            // features' input (d + 2 + 4). Writes: tiles and sketch within d,
+            // masks within d + 3, features within d + 2.
+            forSpots(spots, rng, d + 14, d + 3, [&](const Spot& z, Rng& r, nn::Pool* own) {
+                const int y0 = std::max(z.miny - 8, 0), x0 = std::max(z.minx - 8, 0);
+                const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
+                const size_t wallBefore = wallWrongCount(g, x0, y0, x1, y1);
+                if (wallBefore == 0) return;   // an earlier spot mended this one
+                const size_t before = wrongCount(g, x0, y0, x1, y1);
+                Rect mr;
+                const Mask mm = grown(z, d, mr);
+                std::vector<std::pair<int, int32_t>> saved, savedSketch;
+                for (int y = mr.y0; y < mr.y1; ++y)
+                    for (int x = mr.x0; x < mr.x1; ++x)
+                        if (mm.at(x - mr.x0, y - mr.y0)) {
+                            const int c = y * w + x;
+                            saved.emplace_back(c, g.v[size_t(c)]);
+                            g.v[size_t(c)] = open;
+                            if (drop && sw.v[size_t(c)] > 0) savedSketch.emplace_back(c, sw.v[size_t(c)]);
+                        }
+                nn::Pool& pl = own ? *own : pool;
+                // the masks within 3 cells of the spot, to put back
+                const Rect mk{std::max(0, mr.x0 - 3), std::max(0, mr.y0 - 3), std::min(w, mr.x1 + 3), std::min(h, mr.y1 + 3)};
+                std::vector<uint8_t> keepMasks;
+                if (!savedSketch.empty()) {
+                    for (int y = mk.y0; y < mk.y1; ++y)
+                        for (int x = mk.x0; x < mk.x1; ++x) {
+                            keepMasks.push_back(nah.at(x, y));
+                            keepMasks.push_back(nord.at(x, y));
+                            keepMasks.push_back(must.at(x, y));
+                        }
+                    dropSketch(savedSketch, mr, mk, pl);
+                }
+                auto inside = [&](int c) {
+                    const int x = c % w - mr.x0, y = c / w - mr.y0;
+                    return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
+                };
+                fill(g, r, spotRounds, .9, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
+                if (wallWrongCount(g, x0, y0, x1, y1) < wallBefore && wrongCount(g, x0, y0, x1, y1) <= before) return;
+                for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
+                if (!savedSketch.empty()) {
+                    for (const auto& [c, v] : savedSketch) sw.v[size_t(c)] = v;
+                    size_t i = 0;
+                    for (int y = mk.y0; y < mk.y1; ++y)
+                        for (int x = mk.x0; x < mk.x1; ++x) {
+                            nah.at(x, y) = keepMasks[i++];
+                            nord.at(x, y) = keepMasks[i++];
+                            must.at(x, y) = keepMasks[i++];
+                        }
+                    sketchFeaturesInto(std::max(0, mr.x0 - 2), std::max(0, mr.y0 - 2), std::min(w, mr.x1 + 2),
+                                       std::min(h, mr.y1 + 2), pl);
+                }
+            });
+        }
+    }
+
+    /// The sketch wall at `cells` (inside `mr`) goes, as in dropScraps: the
+    /// masks are made again within `mk` (mr grown by 3: nah reaches 3 cells),
+    /// the dropped cells no longer near a wall, and the features within 2 cells.
+    void dropSketch(const std::vector<std::pair<int, int32_t>>& cells, const Rect& mr, const Rect& mk, nn::Pool& pl) {
+        for (const auto& cv : cells) sw.v[size_t(cv.first)] = 0;
+        for (int y = mk.y0; y < mk.y1; ++y)
+            for (int x = mk.x0; x < mk.x1; ++x) {
+                const int v = sw.at(x, y);
+                nord.at(x, y) = isNorth(v);
+                must.at(x, y) = v > 0 && !isNorth(v);
+                // nah = dilate4(any, 3): a wall within 3 steps (4-neighbour)
+                bool near = false;
+                for (int dy = -3; dy <= 3 && !near; ++dy)
+                    for (int dx = std::abs(dy) - 3; dx <= 3 - std::abs(dy) && !near; ++dx) {
+                        const int xx = x + dx, yy = y + dy;
+                        near = xx >= 0 && yy >= 0 && xx < w && yy < h && sw.at(xx, yy) > 0;
+                    }
+                nah.at(x, y) = nah.at(x, y) && near;
+            }
+        for (const auto& cv : cells) nah.v[size_t(cv.first)] = 0;
+        sketchFeaturesInto(std::max(0, mr.x0 - 2), std::max(0, mr.y0 - 2), std::min(w, mr.x1 + 2), std::min(h, mr.y1 + 2), pl);
     }
 
     /// Felsmaler.grundmuster: lays pure rock and lava tiles in their brush
@@ -1037,6 +1201,16 @@ struct Finisher {
         const int n = label8(objectMask(), labels);
         std::vector<uint8_t> gone(size_t(n) + 1, 0);
         for (int i = 1; i <= n; ++i) gone[size_t(i)] = rng.uniform() >= keep;
+        // An object at a cliff stays (oml#18): plain ground next to the cliff
+        // tile would leave a pair no map has, the cliff looking cut off.
+        for (int y = 0; y < c.h; ++y)
+            for (int x = 0; x < c.w; ++x) {
+                const int l = labels.at(x, y);
+                if (!l || !gone[size_t(l)]) continue;
+                if ((x > 0 && wall[size_t(c.tiles.at(x - 1, y))]) || (x + 1 < c.w && wall[size_t(c.tiles.at(x + 1, y))]) ||
+                    (y > 0 && wall[size_t(c.tiles.at(x, y - 1))]) || (y + 1 < c.h && wall[size_t(c.tiles.at(x, y + 1))]))
+                    gone[size_t(l)] = 0;
+            }
         const Grid<int32_t> fam = grounds();
         for (int pass = 0; pass < 2; ++pass)
             for (int y = 0; y < c.h; ++y)
@@ -1365,6 +1539,8 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     part.reset();
     stage.emplace("paint: patch");
     painter.patch(g, rng, 8);
+    stage.emplace("paint: mend cliffs");
+    painter.mendWalls(g, rng);
     stage.emplace("paint: base pattern");
     if (painter.rock) painter.basePattern(g, rng);
     painter.done = .95;
