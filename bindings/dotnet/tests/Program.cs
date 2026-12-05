@@ -210,7 +210,7 @@ internal static class Program
                 GeneratedMap map = gen.GenerateLearned(profile, model, LearnedQuality.Fast, 1, f => { last = f; return true; });
                 string hash = Fnv1a64(map.Tiles.Select(t => (int)t));
                 Console.WriteLine("learned golden hash: " + hash);
-                Check(hash == "74f69fa6214d7c1d", "learned golden hash matches C++ and Python");
+                Check(hash == "f93ee75a0eb2059e", "learned golden hash matches C++ and Python");
                 Check(Fnv1a64(gen.GenerateLearned(profile, model, LearnedQuality.Fast, 3).Tiles.Select(t => (int)t)) == hash,
                       "learned: same map with 3 threads");
                 Check(last == 1.0 && map.SketchWidth == 32 && map.SketchWalls.Length == 32 * 32, "learned: progress and sketch");

@@ -781,6 +781,99 @@ struct Painter {
         }
     }
 
+    /// Small gaps in north cliffs (oml#23): a north cliff (cell type 8) ends
+    /// and, after at most 2 columns of end cap (cliff cells without north),
+    /// 1 to 4 columns without any cliff in the rows y-1..y+1 and at most 2
+    /// columns of cap, another north cliff goes on in those rows (as
+    /// north_gaps in quality_learned), while the sketch has a north edge
+    /// (NW, N, NE) under every free column. holes() misses most of them: a
+    /// 2x2 block with a tile of the end cap counts as wall. Looks at
+    /// [x0, x1) x [y0, y1) only; returns their number, `mark` gets the cells of
+    /// the free columns in the rows y-1..y+1.
+    size_t northGaps(const Grid<int32_t>& g, int x0, int y0, int x1, int y1, Mask* mark) const {
+        auto cell = [&](int x, int y) {
+            const int v = g.at(x, y);
+            return v >= 0 && v < V ? int(m.mapCell[size_t(m.vocabMapping[size_t(v)])]) : 0;
+        };
+        auto isNorth = [](int v) { return v == 6 || v == 7 || v == 8; };
+        size_t n = 0;
+        for (int y = y0; y < y1; ++y) {
+            const int r0 = std::max(y0, y - 1), r1 = std::min(y1, y + 2);
+            auto col = [&](int x, bool north) {
+                for (int r = r0; r < r1; ++r) {
+                    const int t = cell(x, r);
+                    if (north ? t == 8 : (t >= 8 && t <= 10)) return true;
+                }
+                return false;
+            };
+            for (int x = x0; x + 1 < x1; ++x) {
+                if (cell(x, y) != 8 || col(x + 1, true)) continue;
+                int xx = x + 1;
+                for (int k = 0; k < 2 && xx < x1 && col(xx, false) && !col(xx, true); ++k) ++xx;
+                const int g0 = xx;
+                while (xx < x1 && xx - g0 <= 4 && !col(xx, false)) ++xx;
+                const int g1 = xx;
+                if (g1 - g0 < 1 || g1 - g0 > 4) continue;
+                for (int k = 0; k < 2 && xx < x1 && col(xx, false) && !col(xx, true); ++k) ++xx;
+                if (xx >= x1 || !col(xx, true)) continue;
+                bool sketch = true;
+                for (int c = g0; c < g1 && sketch; ++c) {
+                    bool any = false;
+                    for (int r = std::max(0, y - 1); r < std::min(h, y + 2); ++r) any = any || isNorth(sw.at(c, r));
+                    sketch = any;
+                }
+                if (!sketch) continue;
+                ++n;
+                if (mark)
+                    for (int r = r0; r < r1; ++r)
+                        for (int c = g0; c < g1; ++c) mark->at(c, r) = 1;
+            }
+        }
+        return n;
+    }
+
+    /// nordluecken_bruecken (oml#23): repaints the small north gaps spot by spot,
+    /// pulling harder towards wall tiles each round as closeGaps. A spot is
+    /// kept with fewer such gaps in its box and no more holes, unknown pairs
+    /// or unknown pairs at a cliff (oml#18).
+    void bridgeNorthGaps(Grid<int32_t>& g, Rng& rng, int times = 3) {
+        for (int k = 0; k < times; ++k) {
+            Mask b(w, h, 0);
+            if (northGaps(g, 0, 0, w, h, &b) == 0) break;
+            check();
+            force = 3.0 * double(1 << k);
+            std::vector<Spot> spots;
+            { timing::Scope tm("spots: find"); spots = spotsOf(b); }
+            forSpots(spots, rng, 2 + 14, 2, [&](const Spot& z, Rng& r, nn::Pool* own) {
+                const int y0 = std::max(z.miny - 8, 0), x0 = std::max(z.minx - 8, 0);
+                const int y1 = std::min(h, z.maxy + 9), x1 = std::min(w, z.maxx + 9);
+                const size_t gapsBefore = northGaps(g, x0, y0, x1, y1, nullptr);
+                if (gapsBefore == 0) return;
+                const size_t holesBefore = holesCount(g, x0, y0, x1, y1), wrongBefore = wrongCount(g, x0, y0, x1, y1);
+                const size_t wallBefore = wallWrongCount(g, x0, y0, x1, y1);
+                Rect mr;
+                const Mask mm = grown(z, 2, mr);
+                std::vector<std::pair<int, int32_t>> saved;
+                for (int y = mr.y0; y < mr.y1; ++y)
+                    for (int x = mr.x0; x < mr.x1; ++x)
+                        if (mm.at(x - mr.x0, y - mr.y0)) {
+                            const int c = y * w + x;
+                            saved.emplace_back(c, g.v[size_t(c)]);
+                            g.v[size_t(c)] = open;
+                        }
+                auto inside = [&](int c) {
+                    const int x = c % w - mr.x0, y = c / w - mr.y0;
+                    return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
+                };
+                fill(g, r, spotRounds, .9, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
+                if (!(northGaps(g, x0, y0, x1, y1, nullptr) < gapsBefore && holesCount(g, x0, y0, x1, y1) <= holesBefore &&
+                      wrongCount(g, x0, y0, x1, y1) <= wrongBefore && wallWrongCount(g, x0, y0, x1, y1) <= wallBefore))
+                    for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
+            });
+            force = 1.0;
+        }
+    }
+
     /// Klippennaehte (oml#18): an unknown pair at a cliff tile shows as a cliff
     /// cut off along a tile edge, the pieces offset. patch leaves some, mostly
     /// where the sketch runs a wall on into another ground and no cliff tiles
@@ -1541,6 +1634,8 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     painter.patch(g, rng, 8);
     stage.emplace("paint: mend cliffs");
     painter.mendWalls(g, rng);
+    stage.emplace("paint: north gaps");
+    painter.bridgeNorthGaps(g, rng, tuneKnob("OM_Q_NGAPS", 3));
     stage.emplace("paint: base pattern");
     if (painter.rock) painter.basePattern(g, rng);
     painter.done = .95;

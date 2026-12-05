@@ -257,7 +257,7 @@ Cost: mending takes about 2.3 s on 1024x512 fast (16 threads), the map
 about 3 s more in all (74.4 -> 77.5 s, three runs each); 256x128 within
 the noise.
 
-## Short thin cliffs (oml#23, first part)
+## Short thin cliffs (oml#23)
 
 Level north edges sometimes came out as short thin cliff pieces (one tile
 high) with small gaps between them, often hanging at the ends of west/east
@@ -286,7 +286,7 @@ walls. Sources found in the sketch:
 The sketch is the place for this (the network then paints the line in one
 piece); the tile stages showed that gaps and short pieces come from the first
 fill, scraps removes many, patching, closing gaps and mending (oml#18) add
-none.
+none. On the tiles one repair follows (second part, below).
 
 Measured with `tools/quality_learned` (new columns `north_short/10k`,
 `north_gaps/10k`; template settings as the editor's "netz", fast, threads 16):
@@ -304,9 +304,32 @@ normal there: corners and steps). "breaks" = the step measure of oml#18
 
 Short pieces drop by 10-13 %, the breaks of oml#18 do not get worse; the
 gaps stay. About half of the remaining gaps lie under a continuous north edge
-of the sketch: the network leaves them while filling and closing gaps does
-not get them closed (6 instead of 4 rounds: no change). Still open: a repair
-on the tiles for these.
+of the sketch: the network leaves them while filling, and closing gaps does
+not see them: `holes` looks for 2x2 blocks without any wall tile, and next
+to a gap of 1-3 tiles the block mostly holds a tile of the end cap (6
+instead of 4 rounds: no change).
+
+**Second part: bridging north gaps on the tiles.** `bridgeNorthGaps` runs as
+the last painting step, after mending (so it sees the final cliffs): it finds
+the gaps with the same rule as `north_gaps` (`northGaps`), but only where the
+sketch has a north edge (NW, N, NE) under every free column, and repaints
+each spot (grown by 2) like closing gaps, pulling towards wall tiles 3, 6
+and 12 times harder in its 3 rounds. A spot is kept with fewer such gaps in
+its box and no more holes, unknown pairs or unknown pairs at a cliff
+(oml#18), else its tiles go back. `OM_Q_NGAPS` sets the rounds (measuring
+only). Gaps without a north edge in the sketch stay; looked at, they are
+mostly tangles where several walls meet, not a level line torn apart.
+Template settings, fast, against the first part:
+
+| | short first part | short now | gaps first part | gaps now | breaks first part | breaks now |
+|---|---|---|---|---|---|---|
+| 256x128, seeds 1-16 | 774 | 744 | 123 | 76 | 348 | 344 |
+| 1024x512, seeds 1-8 | 5941 | 5621 | 1029 | 484 | 3370 | 3382 |
+
+The gaps drop by 40-53 % (1024x512: 2.45 -> 1.15 per 10k cells, the originals
+1.7), short pieces by another 4-5 %, the breaks stay within noise (-1 %,
++0.4 %). The step costs about 1.5 s of about 95 s at 1024x512 seed 3; the
+good quality is unchanged (its golden hash too).
 
 ## Using it
 
