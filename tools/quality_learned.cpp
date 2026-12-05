@@ -3,7 +3,8 @@
 //   quality_learned <profiles/op2.json> <width> <height> <seed> [threads 8] [image.ppm]
 // Prints one line: passable, plateau, build, connected, mountains_leaky,
 // unknown_pairs, cliff share, cliff pieces per 10k cells, pieces under 30
-// cells, median piece size, and the tile hash. With an image path it writes
+// cells, median piece size, short north pieces and small north gaps per 10k
+// cells (oml#23, see below), and the tile hash. With an image path it writes
 // the cell types as a PPM picture (cliffs dark, impassable grey, ground light).
 #include <op2maplib/op2maplib.h>
 
@@ -88,11 +89,77 @@ int main(int argc, char** argv) {
     std::sort(sorted.begin(), sorted.end());
     const int small = int(std::count_if(sizes.begin(), sizes.end(), [](int v) { return v < 30; }));
     const int median = sorted.empty() ? 0 : sorted[sorted.size() / 2];
+    // Short thin cliffs (oml#23), on north cliff cells (cell type 8) only:
+    //  north_short: pieces (8-neighbour) shorter than 4 cells (longer side of
+    //               the bounding box);
+    //  north_gaps:  pairs of different pieces where one ends and, after at most
+    //               2 columns of end cap (cliff cells 8-10), 1 to 4 columns
+    //               without any cliff in the rows y-1..y+1 and again at most 2
+    //               columns of cap, another one goes on in those rows. Steps of
+    //               a slanted wall do not count (their side cliff is in the way).
+    // Originals (maps.vol, 39 maps): 8.3 short and 1.7 gaps per 10k cells.
+    auto north = [&](int x, int y) { return ct[size_t(y) * w + x] == 8; };
+    std::vector<int> nl(n, 0), nx0, nx1, ny0, ny1;
+    for (size_t i = 0; i < n; ++i) {
+        if (ct[i] != 8 || nl[i]) continue;
+        const int id = static_cast<int>(nx0.size()) + 1;
+        int x0 = w, x1 = -1, y0 = h, y1 = -1;
+        std::vector<size_t> st{i};
+        nl[i] = id;
+        while (!st.empty()) {
+            const size_t q = st.back();
+            st.pop_back();
+            const int x = int(q % size_t(w)), y = int(q / size_t(w));
+            x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int ax = x + dx, ay = y + dy;
+                    if (ax < 0 || ay < 0 || ax >= w || ay >= h) continue;
+                    const size_t ni = size_t(ay) * w + ax;
+                    if (ct[ni] == 8 && !nl[ni]) { nl[ni] = id; st.push_back(ni); }
+                }
+        }
+        nx0.push_back(x0); nx1.push_back(x1); ny0.push_back(y0); ny1.push_back(y1);
+    }
+    int northShort = 0;
+    for (size_t k = 0; k < nx0.size(); ++k) northShort += std::max(nx1[k] - nx0[k], ny1[k] - ny0[k]) + 1 < 4;
+    std::vector<std::pair<int, int>> gapPairs;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x + 1 < w; ++x) {
+            if (!north(x, y)) continue;
+            const int r0 = std::max(0, y - 1), r1 = std::min(h - 1, y + 1);
+            auto any = [&](int c, bool onlyNorth) {
+                for (int r = r0; r <= r1; ++r) {
+                    const int v = ct[size_t(r) * w + c];
+                    if (onlyNorth ? v == 8 : (v >= 8 && v <= 10)) return true;
+                }
+                return false;
+            };
+            if (any(x + 1, true)) continue;
+            int c = x + 1, k = 0, g = 0;
+            while (c < w && k < 2 && any(c, false) && !any(c, true)) { ++c; ++k; }
+            while (c < w && !any(c, false)) { ++c; ++g; }
+            if (g < 1 || g > 4) continue;
+            k = 0;
+            while (c < w && k < 2 && any(c, false) && !any(c, true)) { ++c; ++k; }
+            if (c >= w) continue;
+            const int a = nl[size_t(y) * w + x];
+            for (int r = r0; r <= r1; ++r) {
+                const int b = nl[size_t(r) * w + c];
+                if (b && b != a) {
+                    gapPairs.emplace_back(std::min(a, b), std::max(a, b));
+                    break;
+                }
+            }
+        }
+    std::sort(gapPairs.begin(), gapPairs.end());
+    const size_t northGaps = size_t(std::unique(gapPairs.begin(), gapPairs.end()) - gapPairs.begin());
     std::printf("%dx%d seed %d: passable %.3f plateau %.3f build %.3f connected %.0f leaky %.0f unknown_pairs %.0f "
-                "cliff %.4f pieces/10k %.2f small %d median %d hash %016llx\n",
+                "cliff %.4f pieces/10k %.2f small %d median %d north_short/10k %.2f north_gaps/10k %.2f hash %016llx\n",
                 w, h, seed, om_mapgen_stat(r, "passable"), om_mapgen_stat(r, "plateau"), om_mapgen_stat(r, "build"),
                 om_mapgen_stat(r, "connected"), om_mapgen_stat(r, "mountains_leaky"), om_mapgen_stat(r, "unknown_pairs"),
                 double(cliffs) / double(n), double(sizes.size()) * 10000.0 / double(n), small, median,
+                northShort * 10000.0 / double(n), double(northGaps) * 10000.0 / double(n),
                 static_cast<unsigned long long>(hash));
     if (argc > 6) {
         std::FILE* f = std::fopen(argv[6], "wb");

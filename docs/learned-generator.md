@@ -257,6 +257,57 @@ Cost: mending takes about 2.3 s on 1024x512 fast (16 threads), the map
 about 3 s more in all (74.4 -> 77.5 s, three runs each); 256x128 within
 the noise.
 
+## Short thin cliffs (oml#23, first part)
+
+Level north edges sometimes came out as short thin cliff pieces (one tile
+high) with small gaps between them, often hanging at the ends of west/east
+walls. Sources found in the sketch:
+
+- **Thinning by chain length.** `thinNorthEdges` (parallel north edges 2-3
+  cells apart: the shorter gives way) measured an edge by the length of its
+  wall chain. A zigzag of short pieces, joined over diagonal cells, made a
+  long chain and won over a long straight edge, even a line of the large
+  shape; what stayed was the zigzag. Removing cell by cell also punched short
+  holes into lines and left short remnants. Now the length is the run of
+  north cells in the row, large-shape lines (`fixedWalls`) never give way, a
+  north cell directly above or below another one counts as a parallel double
+  too, and along each chain holes of up to 2 cells between kept cells are
+  filled again and kept runs under 3 cells next to a removed part go.
+- **Slanted cells on a level edge.** The blurred rim of the large shape gives
+  a level top edge as NW NW N N NE NE; the network paints each slanted cell as
+  a step with a short cliff blob. `straightenNorth` sets the cells inside a
+  run of north cells in a row to N (large-shape lines before the network,
+  network walls after tidying); NW/NE stay at the ends.
+- **Gaps and bits.** `closeNorthGaps` fills up to 2 free sketch cells (rows
+  y-1..y+1 without any wall) between two north edges of one line;
+  `dropNorthBits` drops groups of at most 2 north cells (8-neighbour, = up to
+  4 tiles) that are not part of a large-shape line.
+
+The sketch is the place for this (the network then paints the line in one
+piece); the tile stages showed that gaps and short pieces come from the first
+fill, scraps removes many, patching, closing gaps and mending (oml#18) add
+none.
+
+Measured with `tools/quality_learned` (new columns `north_short/10k`,
+`north_gaps/10k`; template settings as the editor's "netz", fast, threads 16):
+north pieces (cell type 8, 8-neighbour) shorter than 4 tiles, and gaps of 1-4
+free columns between two north pieces in the same or the next row (end caps
+allowed, steps of slanted walls do not count). The 39 original maps have 8.3
+short pieces and 1.7 gaps per 10k cells (short north pieces as such are
+normal there: corners and steps). "breaks" = the step measure of oml#18
+(tile edges at a cliff with an RGB step over 25), summed:
+
+| | short before | short after | gaps before | gaps after | breaks before | breaks after |
+|---|---|---|---|---|---|---|
+| 256x128, seeds 1-16 | 860 (16.4/10k) | 774 (14.8/10k) | 124 | 123 | 365 | 348 |
+| 1024x512, seeds 1-8 | 6858 (16.4/10k) | 5941 (14.2/10k) | 961 | 1029 | 3436 | 3370 |
+
+Short pieces drop by 10-13 %, the breaks of oml#18 do not get worse; the
+gaps stay. About half of the remaining gaps lie under a continuous north edge
+of the sketch: the network leaves them while filling and closing gaps does
+not get them closed (6 instead of 4 rounds: no change). Still open: a repair
+on the tiles for these.
+
 ## Using it
 
 ```c

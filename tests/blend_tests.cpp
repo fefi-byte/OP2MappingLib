@@ -653,7 +653,7 @@ int main(int argc, char** argv) {
             om_mapgen_result_free(r);
         }
         CHECK(hashes[0] == hashes[1]);
-        CHECK(hashes[0] == "bbdc26bed8a9c022");
+        CHECK(hashes[0] == "74f69fa6214d7c1d");
         // "device" (oml#19): CPU and GPU (where the build has one) give the same map.
         {
             char gpu[256] = "x";
@@ -668,7 +668,7 @@ int main(int argc, char** argv) {
                 if (!r) continue;
                 std::vector<uint16_t> t(64 * 64);
                 om_mapgen_get_tiles(r, t.data(), 64 * 64);
-                CHECK(hashGrid(std::vector<int>(t.begin(), t.end())) == 0xbbdc26bed8a9c022ull);
+                CHECK(hashGrid(std::vector<int>(t.begin(), t.end())) == 0x74f69fa6214d7c1dull);
                 om_mapgen_result_free(r);
             }
             om_mapgen_set(s, "device", 0);
@@ -693,7 +693,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(good[0] == good[1]);
-            CHECK(good[0] == "4fcd07583de0a616");
+            CHECK(good[0] == "e63cee842ce95947");
         }
         // The template with all additions (tests/vectors/mapgen_learned_full.json), 128 x 128.
         {
@@ -724,7 +724,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(full[0] == full[1]);
-            CHECK(full[0] == "609c227b54c874e8");
+            CHECK(full[0] == "5522cafc19fd2193");
             // A gradient: flat sand in the north, rugged in the south.
             om_mapgen_set(f, "gradient", 1);
             om_mapgen_set(f, "gradient_ground_start", 2);
@@ -777,7 +777,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(chunks[0] == chunks[1] && chunks[0] == chunks[2]);
-            CHECK(chunks[0] == "af5f63037fbf6a7b");
+            CHECK(chunks[0] == "d7cb433ef7ca496e");
             om_mapgen_settings_free(f);
         }
         // Sketch only: no tiles, a sketch with walls. Golden sketch
@@ -810,7 +810,7 @@ int main(int argc, char** argv) {
             std::printf("  sketch: seed 3 hash %s, seed 9 hash %s\n", sketches[0].c_str(), sketches[2].c_str());
             CHECK(sketches[0] == sketches[1]);
             CHECK(sketches[0] != sketches[2]);
-            CHECK(sketches[0] == "39bcea16741d2289");
+            CHECK(sketches[0] == "d54418685f4d8256");
         }
         // Painting from a finished sketch (om_mapgen_paint_learned) gives the same
         // map as om_mapgen_generate_learned, bit for bit (the golden hashes above);
@@ -848,8 +848,8 @@ int main(int argc, char** argv) {
                 const std::string good1 = paint(s, goodSketch, OM_LEARNED_GOOD, 1);
                 const std::string good2 = paint(s, fastSketch, OM_LEARNED_GOOD, 3);       // int8 sketch: drawn again
                 std::printf("  painted from the sketch: fast %s, good %s\n", fast1.c_str(), good1.c_str());
-                CHECK(fast1 == "bbdc26bed8a9c022" && fast2 == fast1);
-                CHECK(good1 == "4fcd07583de0a616" && good2 == good1);
+                CHECK(fast1 == "74f69fa6214d7c1d" && fast2 == fast1);
+                CHECK(good1 == "e63cee842ce95947" && good2 == good1);
                 // Other settings than the sketch's are refused; a painted map holds no sketch.
                 om_mapgen_set_seed(s, 4);
                 CHECK(om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_FAST, 1, nullptr, nullptr, err,
@@ -881,7 +881,7 @@ int main(int argc, char** argv) {
             om_mapgen_result* fs =
                 m ? om_mapgen_generate_learned(p, m, f, OM_LEARNED_SKETCH, 8, nullptr, nullptr, err, sizeof err) : nullptr;
             CHECK(fs != nullptr);
-            if (fs) CHECK(paint(f, fs, OM_LEARNED_FAST, 2) == "609c227b54c874e8");
+            if (fs) CHECK(paint(f, fs, OM_LEARNED_FAST, 2) == "5522cafc19fd2193");
             om_mapgen_result_free(fs);
             om_mapgen_settings_free(f);
         }

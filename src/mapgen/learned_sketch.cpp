@@ -604,27 +604,142 @@ Grid<int32_t> tidyWalls(const Grid<int32_t>& wv, const Grid<int32_t>& zone, Rng&
 }
 
 /// nordkanten_ausduennen: parallel north edges close together; the shorter one gives way.
-Grid<int32_t> thinNorthEdges(const Grid<int32_t>& wv, int gap = 3) {
+/// The length of an edge is its run of north cells in the row (oml#23: the
+/// chain length let a zigzag of short pieces win over a long straight edge),
+/// lines of the large shape (`fixed`, values < 9) always stay. Cell by cell
+/// the thinning punched short holes into a line and left short remnants;
+/// along each chain, holes of up to `hole` cells between kept cells are filled
+/// again and kept runs under `rest` cells next to a removed part go as well.
+Grid<int32_t> thinNorthEdges(const Grid<int32_t>& wv, const Grid<int32_t>* fixed, bool stacked = true, int gap = 3, int hole = 2,
+                             int rest = 3) {
     Grid<int32_t> out = wv;
     const int h = wv.h, q = wv.w;
     std::vector<int> len(size_t(h) * q, 0);
     const ChainList cl = chainsOf(wv);
-    for (const auto& c : cl.chains)
-        for (int p : c) len[size_t(p)] = static_cast<int>(c.size());
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < q;) {
+            if (!isNorth(wv.at(x, y))) { ++x; continue; }
+            int e = x;
+            while (e < q && isNorth(wv.at(e, y))) ++e;
+            for (int k = x; k < e; ++k) {
+                const size_t p = size_t(y) * q + k;
+                len[p] = fixed && fixed->v[p] < 9 ? 1 << 20 : e - x;
+            }
+            x = e;
+        }
     std::vector<int> cells;
     for (size_t p = 0; p < wv.v.size(); ++p) if (isNorth(wv.v[p])) cells.push_back(static_cast<int>(p));
     std::stable_sort(cells.begin(), cells.end(), [&](int a, int b) { return len[size_t(a)] < len[size_t(b)]; });
     for (int p : cells) {
         const int y = p / q, x = p % q;
-        if (!out.at(x, y)) continue;
+        if (!out.at(x, y) || (fixed && fixed->v[size_t(p)] < 9)) continue;
         for (int dy = -gap; dy <= gap; ++dy) {
-            if (dy >= -1 && dy <= 1) continue;
+            // Directly above or below counts too (oml#23): a north edge is one
+            // cell thick, a second one right next to it is a parallel double.
+            if (dy == 0 || (!stacked && (dy == -1 || dy == 1))) continue;
             const int c = y + dy;
             if (c >= 0 && c < h && isNorth(out.at(x, c)) && len[size_t(c) * q + x] >= len[size_t(p)]) {
                 out.at(x, y) = 0;
                 break;
             }
         }
+    }
+    for (const auto& c : cl.chains) {
+        const size_t n = c.size();
+        std::vector<uint8_t> keep(n);
+        bool any = false;
+        for (size_t i = 0; i < n; ++i) {
+            keep[i] = out.v[size_t(c[i])] != 0;
+            any = any || !keep[i];
+        }
+        if (!any) continue;
+        for (size_t i = 0; i < n;) {
+            if (keep[i]) { ++i; continue; }
+            size_t j = i;
+            while (j < n && !keep[j]) ++j;
+            if (i > 0 && j < n && j - i <= size_t(hole)) std::fill(keep.begin() + long(i), keep.begin() + long(j), uint8_t(1));
+            i = j;
+        }
+        for (size_t i = 0; i < n;) {
+            if (!keep[i]) { ++i; continue; }
+            size_t j = i;
+            while (j < n && keep[j]) ++j;
+            bool line = false;
+            for (size_t k = i; k < j; ++k) line = line || (fixed && fixed->v[size_t(c[k])] < 9);
+            if ((i > 0 || j < n) && j - i < size_t(rest) && !line) std::fill(keep.begin() + long(i), keep.begin() + long(j), uint8_t(0));
+            i = j;
+        }
+        for (size_t i = 0; i < n; ++i) out.v[size_t(c[i])] = keep[i] ? wv.v[size_t(c[i])] : 0;
+    }
+    return out;
+}
+
+/// Straight north edges (oml#23): inside a run of north cells along a row
+/// (NW, N, NE) the fall direction becomes N; NW/NE stay only at the ends. The
+/// blurred rim of the large shape gives a level top edge as NW NW N N NE NE,
+/// and the network paints each slanted cell as a step with a short cliff blob.
+/// `none` is the value of an empty cell (0 for walls, 9 for the large shape).
+void straightenNorth(Grid<int32_t>& g, int none) {
+    const int h = g.h, q = g.w;
+    auto north = [&](int x, int y) { return x >= 0 && x < q && g.at(x, y) != none && isNorth(g.at(x, y)); };
+    for (int y = 0; y < h; ++y) {
+        std::vector<uint8_t> inner(size_t(q), 0);
+        for (int x = 1; x + 1 < q; ++x) inner[size_t(x)] = north(x, y) && north(x - 1, y) && north(x + 1, y);
+        for (int x = 0; x < q; ++x)
+            if (inner[size_t(x)]) g.at(x, y) = 7;
+    }
+}
+
+/// Short gaps in a north edge (oml#23): a north cell whose line stops and,
+/// after at most `gap` free cells in the same row, goes on with a north cell
+/// in that row or the next one up or down. The free cells (rows y-1..y+1
+/// without any wall) become north walls, so the line runs through; the
+/// originals hardly have such gaps, the network paints them as short pieces.
+Grid<int32_t> closeNorthGaps(const Grid<int32_t>& wv, int gap = 2) {
+    Grid<int32_t> out = wv;
+    const int h = wv.h, q = wv.w;
+    auto freeColumn = [&](int x, int y) {
+        for (int c = std::max(0, y - 1); c <= std::min(h - 1, y + 1); ++c)
+            if (out.at(x, c) > 0) return false;
+        return true;
+    };
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x + 2 < q; ++x) {
+            if (!isNorth(out.at(x, y)) || !freeColumn(x + 1, y)) continue;
+            int end = -1;
+            for (int xx = x + 2; xx < std::min(q, x + 2 + gap); ++xx) {
+                if (freeColumn(xx, y)) continue;
+                for (int c = std::max(0, y - 1); c <= std::min(h - 1, y + 1); ++c)
+                    if (isNorth(out.at(xx, c))) end = xx;
+                break;
+            }
+            if (end < 0) continue;
+            for (int xx = x + 1; xx < end; ++xx) out.at(xx, y) = 7;
+        }
+    return out;
+}
+
+/// North bits (oml#23): groups of north cells (8-neighbour) of at most `most`
+/// cells, not part of a large-shape line, go. The network leaves them between
+/// the terrace walls and at the ends of west/east walls; painted they are the
+/// short thin cliff pieces the originals hardly have.
+Grid<int32_t> dropNorthBits(const Grid<int32_t>& wv, const Grid<int32_t>* fixed, int most = 2) {
+    Grid<int32_t> out = wv;
+    Mask north(wv.w, wv.h);
+    for (size_t i = 0; i < wv.v.size(); ++i) north.v[i] = isNorth(wv.v[i]);
+    Grid<int32_t> labels;
+    const int n = label8(north, labels);
+    std::vector<int> size(size_t(n) + 1, 0);
+    std::vector<uint8_t> line(size_t(n) + 1, 0);
+    for (size_t i = 0; i < labels.v.size(); ++i) {
+        const int l = labels.v[i];
+        if (!l) continue;
+        size[size_t(l)] += 1;
+        if (fixed && fixed->v[i] < 9) line[size_t(l)] = 1;
+    }
+    for (size_t i = 0; i < labels.v.size(); ++i) {
+        const int l = labels.v[i];
+        if (l && size[size_t(l)] <= most && !line[size_t(l)]) out.v[i] = 0;
     }
     return out;
 }
@@ -781,6 +896,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
         }
         lines = extra::dropShortWalls(lines, 9, 9);
     }
+    straightenNorth(lines, 9);
     Mask lineMask(sw, sh);
     for (size_t i = 0; i < lineMask.v.size(); ++i) lineMask.v[i] = isLine(i);
     {
@@ -835,8 +951,11 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
         part.emplace("sketch: network rounds");
         auto [wv, gv] = drawFromNet(m, raster, ground0, want, rng, tuneKnob("OM_Q_SKETCH", 16), pool, progress, fixedWalls, gBias);
         part.emplace("sketch: tidy walls");
-        wv = thinNorthEdges(tidyWalls(wv, raster, rng));
+        wv = tidyWalls(wv, raster, rng);
+        straightenNorth(wv, 0);
+        wv = thinNorthEdges(wv, fixedWalls);
         if (p.coherence > 0) wv = extra::dropShortWalls(wv, static_cast<int>(12 + 16 * calmT), 0);
+        wv = dropNorthBits(closeNorthGaps(wv), fixedWalls);
         int walls = 0;
         for (int y = R; y < sh - R; ++y)
             for (int x = R; x < sw - R; ++x) walls += wv.at(x, y) > 0;
