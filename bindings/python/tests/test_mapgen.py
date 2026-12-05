@@ -213,6 +213,20 @@ def main() -> int:
             check(False, "other settings than the sketch's are refused")
         except Op2MapLibError:
             pass
+        # oml#22: "device" applies per call, also painting from a sketch drawn
+        # with another one (GPU first, then CPU in the same process); the
+        # result tells where the networks ran. Same map either way.
+        gpu = MapGenerator(vec["template"], seed=vec["seed"], device=2, **vec["settings"])
+        cpu = MapGenerator(vec["template"], seed=vec["seed"], device=1, **vec["settings"])
+        mg = ks.paint(profile, model, settings=gpu)
+        check(mg.device_used in (1, 2) and mg.gpu_runs + mg.cpu_runs > 0,
+              f"device_used reported ({mg.device_used}, gpu {mg.gpu_runs}, cpu {mg.cpu_runs})")
+        mc = ks.paint(profile, model, settings=cpu)
+        check(mc.device_used == 1 and mc.gpu_runs == 0 and mc.cpu_runs > 0,
+              f"device CPU from the sketch: no GPU runs ({mc.device_used}, gpu {mc.gpu_runs}, cpu {mc.cpu_runs})")
+        dc = cpu.generate_learned(profile, model, vec["quality"])
+        check(dc.device_used == 1 and dc.gpu_runs == 0, "device CPU directly: no GPU runs")
+        check(fnv1a64(mg.tiles) == fnv1a64(mc.tiles) == fnv1a64(dc.tiles) == vec["fnv1a64"], "same map on GPU and CPU")
     good = json.loads((REPO / "tests" / "vectors" / "mapgen_learned_good.json").read_text(encoding="utf-8"))
     with gen.sketch_learned(profile, model, LearnedQuality.GOOD) as ks:
         check(ks.quality == LearnedQuality.SKETCH_GOOD, "sketch for quality good")

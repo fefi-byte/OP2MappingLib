@@ -37,6 +37,8 @@ struct Result {
     /// Learned generator, sketch-only results: the whole sketch with the settings
     /// and networks it was drawn with, so a map can be painted from it later.
     std::shared_ptr<const LearnedSketch> learnedSketch;
+    /// Learned generator: network runs of this call on the GPU and on the CPU (oml#22).
+    long gpuRuns = 0, cpuRuns = 0;
 };
 
 /// Generates a map (same profile, params and seed = same map). Throws

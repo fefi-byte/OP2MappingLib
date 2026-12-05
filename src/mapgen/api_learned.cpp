@@ -142,7 +142,14 @@ om_mapgen_result* runLearned(const om_profile* profile, const om_mapgen_model* m
                 r = new om_mapgen_result{om::gen::paintMap(profile->profile, *model->model, p, sk, quality, pool, fn)};
             }
         }
-        om::gen::timing::report("learned generator", "vector path: " + om::nn::vectorPath());
+        r->result.gpuRuns = pool.counts().gpu;
+        r->result.cpuRuns = pool.counts().cpu;
+        // The note says where the networks ran: the stage scopes of the
+        // parallel threads are not counted (timing::Mute), these counters are.
+        std::string note = "vector path: " + om::nn::vectorPath() + "\n  networks: " +
+                           std::to_string(r->result.gpuRuns) + " runs on the GPU, " +
+                           std::to_string(r->result.cpuRuns) + " on the CPU (device " + std::to_string(p.device) + ")";
+        om::gen::timing::report("learned generator", note);
         return r;
     } catch (const om::gen::Cancelled&) {
         om::setError(err, err_size, "cancelled");
@@ -197,7 +204,18 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_paint_learned(const om_profile* profi
         om::setError(err, err_size, "the settings differ from those the sketch was drawn with");
         return nullptr;
     }
-    return runLearned(profile, model, given->params, quality, threads, progress, user, given, err, err_size);
+    // The map comes from the sketch's settings; where it is computed (device,
+    // not part of the map) from the settings of this call (oml#22).
+    om::gen::Params p = given->params;
+    if (settings) p.device = settings->params.device;
+    return runLearned(profile, model, p, quality, threads, progress, user, given, err, err_size);
+}
+
+OM_API int OM_CALL om_mapgen_device_used(const om_mapgen_result* result, int64_t* gpu_runs, int64_t* cpu_runs) {
+    const long g = result ? result->result.gpuRuns : 0, c = result ? result->result.cpuRuns : 0;
+    if (gpu_runs) *gpu_runs = g;
+    if (cpu_runs) *cpu_runs = c;
+    return g > 0 ? 2 : c > 0 ? 1 : 0;
 }
 
 OM_API int OM_CALL om_mapgen_sketch_quality(const om_mapgen_result* result) {

@@ -1667,6 +1667,7 @@ void SketchNet::run(int h, int w, const int32_t* wall, const int32_t* ground, co
             gen::timing::Scope tm("nn: sketch net on the GPU");
             ok = gpu::sketchRun(*this, h, w, wall, ground, zone, gw, gg, pool);
         }
+        if (ok) pool.countRun(true);
         if (ok && gm == 1 && tested) {
             wallLogits = std::move(gw);
             groundLogits = std::move(gg);
@@ -1689,6 +1690,7 @@ void SketchNet::run(int h, int w, const int32_t* wall, const int32_t* ground, co
         }
     }
 #endif
+    pool.countRun(false);
     runCpu(h, w, wall, ground, zone, wallLogits, groundLogits, pool);
 }
 
@@ -1757,6 +1759,7 @@ Act TileNet::features(int h, int w, const int32_t* tiles, const Act& posPlanes, 
             gen::timing::Scope tm("nn: tile net on the GPU");
             ok = gpu::tileFeatures(*this, h, w, tiles, posPlanes, sketch, g, pool);
         }
+        if (ok) pool.countRun(true);
         if (ok && gm == 1 && tested) return g;
         if (ok) {
             Act c = featuresCpu(h, w, tiles, posPlanes, sketch, pool);
@@ -1774,6 +1777,7 @@ Act TileNet::features(int h, int w, const int32_t* tiles, const Act& posPlanes, 
         }
     }
 #endif
+    pool.countRun(false);
     return featuresCpu(h, w, tiles, posPlanes, sketch, pool);
 }
 

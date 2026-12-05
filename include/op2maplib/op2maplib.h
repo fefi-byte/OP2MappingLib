@@ -475,7 +475,11 @@ OM_API void OM_CALL om_mapgen_settings_free(om_mapgen_settings* settings);
  *                           (Vulkan) exists only in builds with OP2MAPLIB_GPU
  *                           and only for the int8 networks (fast, sketch); 0
  *                           and 2 use it there when a GPU passed its checks
- *                           (om_mapgen_gpu_name), else the CPU
+ *                           (om_mapgen_gpu_name), else the CPU. It applies
+ *                           per call, also when painting from a sketch
+ *                           (om_mapgen_paint_learned takes it from the
+ *                           settings given there); om_mapgen_device_used
+ *                           tells where a call ran
  * Mountains and plateaus are planned on a world 32 cells larger on every side
  * and cut out, so their walls run off the map edge as in the original maps.
  * The seed has its own setter (64 bits do not fit a double exactly).
@@ -628,7 +632,7 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
  * drawn with the other networks is drawn again first (see
  * om_mapgen_sketch_quality). settings may be NULL (the sketch's own are used);
  * if given, they must equal those the sketch was drawn with, else the call
- * fails. The sketch result stays valid and can be painted again. threads,
+ * fails ("device" excepted: it is taken from them, not from the sketch). The sketch result stays valid and can be painted again. threads,
  * progress, user, err: as om_mapgen_generate_learned. Returns NULL with a
  * message in err on failure or cancel.
  */
@@ -637,6 +641,16 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_paint_learned(const om_profile* profi
                                                          const om_mapgen_result* sketch, int quality, int threads,
                                                          om_progress_fn progress, void* user, char* err,
                                                          size_t err_size);
+/**
+ * Where the networks of the learned generator call that made `result` ran
+ * (oml#22): 2 = GPU (at least one network run on the GPU), 1 = CPU only,
+ * 0 = no network run (other generators, NULL). gpu_runs and cpu_runs (may be
+ * NULL) get the number of network runs on each. Painting from a sketch counts
+ * the painting only (and the sketch when it is drawn again). The setting
+ * "device" says where they may run; this says where they did (no GPU, a GPU
+ * switched off after its self test, OM_MAPGEN_GPU).
+ */
+OM_API int OM_CALL om_mapgen_device_used(const om_mapgen_result* result, int64_t* gpu_runs, int64_t* cpu_runs);
 /**
  * Which sketch a sketch-only result holds: OM_LEARNED_SKETCH (int8 networks, for
  * quality fast) or OM_LEARNED_SKETCH_GOOD (float networks, for quality good);

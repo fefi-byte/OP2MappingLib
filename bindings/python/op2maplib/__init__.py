@@ -243,6 +243,7 @@ def _load():
         "om_mapgen_paint_learned": (P, [P, P, P, P, ctypes.c_int, ctypes.c_int, _PROGRESS, P,
                                         ctypes.c_char_p, ctypes.c_size_t]),
         "om_mapgen_sketch_quality": (ctypes.c_int, [P]),
+        "om_mapgen_device_used": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64)]),
         "om_mapgen_sketch_size": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)]),
         "om_mapgen_get_sketch": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
                                                 ctypes.c_int32]),
@@ -1041,6 +1042,11 @@ class GeneratedMap:
     sketch_height: int = 0
     sketch_walls: list[int] | None = None
     sketch_grounds: list[int] | None = None
+    # Learned generator: where its networks ran in this call (om_mapgen_device_used):
+    # 2 GPU, 1 CPU only, 0 no network (other generators); runs on each.
+    device_used: int = 0
+    gpu_runs: int = 0
+    cpu_runs: int = 0
 
     @classmethod
     def _from_handle(cls, h, ground_count: int) -> "GeneratedMap":
@@ -1075,6 +1081,8 @@ class GeneratedMap:
             wb, gb = (ctypes.c_uint8 * sn)(), (ctypes.c_uint8 * sn)()
             _lib.om_mapgen_get_sketch(h, wb, gb, sn)
             walls, grounds = list(wb), list(gb)
+        gr, cr = ctypes.c_int64(), ctypes.c_int64()
+        dev = _lib.om_mapgen_device_used(h, ctypes.byref(gr), ctypes.byref(cr))
         return cls(w, ht, list(tiles), list(cells), lists[0], lists[1], zones, stats,
                    shares, feats, [_lib.om_mapgen_feature_report(h, k) for k in range(5)],
-                   sw.value, sh.value, walls, grounds)
+                   sw.value, sh.value, walls, grounds, dev, gr.value, cr.value)

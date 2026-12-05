@@ -69,6 +69,20 @@ public:
     /// see gpu.hpp); the results are the same.
     void setGpu(bool on) { gpu_ = on; }
     bool gpu() const { return gpu_; }
+    /// Network runs of this generator call (oml#22): where each ran (GPU or
+    /// CPU). A pool made for a piece of the work (a thread of a parallel
+    /// stage) counts into its parent's counters (shareCounts).
+    struct Counts {
+        std::atomic<long> gpu{0}, cpu{0};
+    };
+    void countRun(bool onGpu) { ++(onGpu ? counts_->gpu : counts_->cpu); }
+    const Counts& counts() const { return *counts_; }
+    /// Takes over the parent's settings (int8, GPU) and counts into its counters.
+    void follow(const Pool& parent) {
+        int8_ = parent.int8_;
+        gpu_ = parent.gpu_;
+        counts_ = parent.counts_;
+    }
 
     /// Makes the pool serial for jobs below `work` units while in scope.
     struct SerialBelow {
@@ -99,6 +113,8 @@ private:
     bool serial_ = false;
     bool int8_ = false;
     bool gpu_ = false;
+    Counts ownCounts_;
+    Counts* counts_ = &ownCounts_;
 };
 
 // ---------------------------------------------------------------------------

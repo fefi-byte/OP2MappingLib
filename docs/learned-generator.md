@@ -584,8 +584,14 @@ sketch) only; project, softmax and the choices stay on the CPU. Built only with 
 Vulkan headers; the loader `libvulkan.so.1` / `vulkan-1.dll` is opened at run
 time, so there is no link dependency). The setting `device` chooses: 0
 automatic, 1 CPU, 2 GPU (0 and 2 use a GPU where the build and the machine
-have one); `om_mapgen_gpu_name` tells which GPU is in use. The environment
-overrides it for measuring: `OM_MAPGEN_GPU=0|1`, `OM_MAPGEN_GPU=check` (GPU
+have one); `om_mapgen_gpu_name` tells which GPU is in use. The setting
+applies per call, also to `om_mapgen_paint_learned` (taken from the settings
+given there, not from the sketch; oml#22). `om_mapgen_device_used` (Python:
+`GeneratedMap.device_used`, `gpu_runs`, `cpu_runs`) tells where the networks
+of a call actually ran, and with `OM_MAPGEN_TIMES` the table has a line
+`networks: N runs on the GPU, M on the CPU` (the stage lines such as
+`nn: tile net on the GPU` miss the runs of the parallel threads, e.g. all
+of fill on large maps). The environment overrides it for measuring: `OM_MAPGEN_GPU=0|1`, `OM_MAPGEN_GPU=check` (GPU
 and CPU, stderr reports how many values differ; the CPU result is kept).
 Without a loader, without a real GPU (llvmpipe is skipped) or without the
 features below it runs on the CPU as before.
