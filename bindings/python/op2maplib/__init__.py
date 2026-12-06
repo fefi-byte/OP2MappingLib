@@ -8,7 +8,7 @@ Loads the op2maplib shared library and wraps its C API
                 draw cliffs
     Regions   - connected passable regions of a map (enclosed areas)
     MapGenerator / GeneratedMap - generate a whole map from a seed
-    place_resources / Resource - ore beacons, magma vents and fumaroles
+    place_resources / Resource / tile_grounds - ore beacons, magma vents and fumaroles
 
 plus the helpers version() and snap_cliff_point().
 
@@ -57,7 +57,7 @@ from typing import Iterable, Sequence
 
 __all__ = ["LearnedModel", "LearnedQuality", "Profile", "BlendMap", "Change", "TileRole", "CliffSide", "Op2MapLibError", "version",
            "snap_cliff_point", "Regions", "MapGenerator", "GeneratedMap", "Symmetry", "FeatureKind",
-           "Resource", "ResourceKind", "place_resources"]
+           "Resource", "ResourceGround", "ResourceKind", "place_resources", "tile_grounds"]
 
 
 class Op2MapLibError(RuntimeError):
@@ -258,10 +258,13 @@ def _load():
         "om_resource_set": (ctypes.c_int, [P, ctypes.c_char_p, ctypes.c_double]),
         "om_resource_get": (ctypes.c_double, [P, ctypes.c_char_p]),
         "om_resource_set_seed": (None, [P, ctypes.c_uint64]),
+        "om_resource_tile_grounds": (ctypes.c_int, [P, ctypes.POINTER(_Mapping), ctypes.c_int32,
+                                                    ctypes.POINTER(ctypes.c_uint8)]),
         "om_resources_place": (P, [ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8),
-                                   ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32,
+                                   ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+                                   ctypes.POINTER(ctypes.c_int32), ctypes.c_int32,
                                    P, ctypes.c_char_p, ctypes.c_size_t]),
-        "om_mapgen_place_resources": (P, [P, P, ctypes.c_char_p, ctypes.c_size_t]),
+        "om_mapgen_place_resources": (P, [P, P, P, ctypes.c_char_p, ctypes.c_size_t]),
         "om_resources_free": (None, [P]),
         "om_resources_count": (ctypes.c_int, [P]),
         "om_resources_get": (ctypes.c_int, [P, ctypes.c_int, ctypes.POINTER(_Resource)]),
@@ -1117,6 +1120,30 @@ class ResourceKind:
     FUMAROLE = 3     # for a Geothermal Plant
 
 
+class ResourceGround:
+    """Ground bits per cell for the resource rules (om_resource_ground); 0 = unknown."""
+    MUD = 1
+    ROCK = 2          # the profile also files the plain lava rock tiles here
+    SAND = 4
+    LAVA_ROCK = 8     # lava rock and its transitions to rock
+    VEGETATION = 16
+    SNOW = 32
+
+
+def tile_grounds(profile: "Profile", mappings) -> list[int]:
+    """Ground bits (ResourceGround) per entry of a tile mapping table
+    (om_resource_tile_grounds); mappings are (tileset name, image) pairs, e.g.
+    Profile.standard_mapping(). A cell's ground is the entry of its mapping index."""
+    maps = list(mappings)
+    if not maps:
+        return []
+    names = [str(n).encode() for n, _ in maps]   # kept alive during the call
+    arr = (_Mapping * len(maps))(*[_Mapping(n, int(img)) for n, (_, img) in zip(names, maps)])
+    out = (ctypes.c_uint8 * len(maps))()
+    _lib.om_resource_tile_grounds(profile._h, arr, len(maps), out)
+    return list(out)
+
+
 @dataclass
 class Resource:
     """One placed site (om_resource).
@@ -1142,7 +1169,7 @@ _RESOURCE_STATS = ("wanted_common", "wanted_rare", "wanted_vents", "wanted_fumar
 
 
 def place_resources(width: int, height: int, cell_types, spawns=(), blocked=None, seed: int = 1,
-                    **settings: float) -> tuple[list[Resource], dict[str, float]]:
+                    grounds=None, **settings: float) -> tuple[list[Resource], dict[str, float]]:
     """Places ore beacons, magma vents and fumaroles (om_resources_place).
 
     Every site is reachable from every spawn and has room for its 2x1
@@ -1154,6 +1181,10 @@ def place_resources(width: int, height: int, cell_types, spawns=(), blocked=None
         spawns: (x, y) start positions; the sites lie in the first one's region.
         blocked: width*height values, nonzero = no building here (lava-possible
             cells, ...), or None.
+        grounds: width*height ground bits (ResourceGround, see tile_grounds),
+            or None = no ground rule. With them magma vents and their Magma
+            Well lie on rock or lava rock only and fumaroles with their
+            Geothermal Plant never on sand.
         seed: same input, settings and seed = same sites.
         settings: numeric settings by key (ore_count=12, fair=0, ...).
 
@@ -1166,6 +1197,7 @@ def place_resources(width: int, height: int, cell_types, spawns=(), blocked=None
     n = width * height
     cells = (ctypes.c_uint8 * n)(*cell_types)
     blk = (ctypes.c_uint8 * n)(*[1 if b else 0 for b in blocked]) if blocked is not None else None
+    gr = (ctypes.c_uint8 * n)(*grounds) if grounds is not None else None
     sp = list(spawns)
     xy = (ctypes.c_int32 * (2 * max(1, len(sp))))(*[v for p in sp for v in p])
     st = _lib.om_resource_settings_create()
@@ -1175,7 +1207,7 @@ def place_resources(width: int, height: int, cell_types, spawns=(), blocked=None
                 raise Op2MapLibError(f"unknown resource setting: {k}")
         _lib.om_resource_set_seed(st, seed)
         err = ctypes.create_string_buffer(512)
-        h = _lib.om_resources_place(width, height, cells, blk, xy, len(sp), st, err, len(err))
+        h = _lib.om_resources_place(width, height, cells, blk, gr, xy, len(sp), st, err, len(err))
         if not h:
             raise Op2MapLibError(f"could not place resources: {err.value.decode(errors='replace')}")
         try:
@@ -1192,12 +1224,17 @@ def place_resources(width: int, height: int, cell_types, spawns=(), blocked=None
         _lib.om_resource_settings_free(st)
 
 
-def _generated_place_resources(self, seed: int = 1, **settings: float):
+def _generated_place_resources(self, profile: "Profile | None", seed: int = 1, **settings: float):
     """Places resources on this map (as om_mapgen_place_resources): its cell
     types and spawns, with its lava-possible zones and the cells within 2 of
-    a volcano blocked. Pass the map's seed so the sites follow it.
-    Returns (sites, stats) as place_resources()."""
+    a volcano blocked, the grounds from its tiles through `profile` (the one
+    it was generated with; None = no ground rule). Pass the map's seed so the
+    sites follow it. Returns (sites, stats) as place_resources()."""
     w, h = self.width, self.height
+    grounds = None
+    if profile is not None:
+        per = tile_grounds(profile, profile.standard_mapping())
+        grounds = [per[t] if 0 <= t < len(per) else 0 for t in self.tiles]
     blocked = [0] * (w * h)
     for zone in self.lava_zones:
         for x, y in zone:
@@ -1209,7 +1246,7 @@ def _generated_place_resources(self, seed: int = 1, **settings: float):
                 x, y = vx + dx, vy + dy
                 if 0 <= x < w and 0 <= y < h:
                     blocked[y * w + x] = 1
-    return place_resources(w, h, self.cell_types, self.spawns, blocked, seed, **settings)
+    return place_resources(w, h, self.cell_types, self.spawns, blocked, seed, grounds, **settings)
 
 
 GeneratedMap.place_resources = _generated_place_resources

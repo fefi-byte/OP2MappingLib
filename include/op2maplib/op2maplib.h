@@ -678,8 +678,11 @@ OM_API int OM_CALL om_mapgen_get_sketch(const om_mapgen_result* result, uint8_t*
 /* buildable ground (fast, medium or slow passable or bulldozed; no cliff,   */
 /* wall, lava, tube or rubble) with the site under one of the building's two */
 /* cells, outside the spawns' free circles and off blocked cells (lava-      */
-/* possible zones). Sites never share building windows. Works on any map     */
-/* (cell types plus spawns) and on generator results (classic and learned).  */
+/* possible zones). Sites never share building windows. Ground (user rule): */
+/* a magma vent and both cells of its Magma Well lie on rock or lava rock    */
+/* only, a fumarole and its Geothermal Plant never on sand (cells of unknown */
+/* ground take neither); ore has no ground rule. Works on any map (cell      */
+/* types, grounds and spawns) and on generator results (classic, learned).   */
 /* Single-threaded; same input, settings and seed give the same sites on     */
 /* every platform.                                                           */
 
@@ -703,6 +706,27 @@ typedef struct om_resource {
                           windows of all set bits are buildable and free of other sites */
     int32_t spawn;     /* index of the spawn this site was placed for (setting "fair"), else -1 */
 } om_resource;
+
+/** Ground bits per cell for the resource rules (om_resource_tile_grounds). 0 = unknown. */
+typedef enum om_resource_ground {
+    OM_RESOURCE_GROUND_MUD        = 1,    /* profile ground "mud" */
+    OM_RESOURCE_GROUND_ROCK       = 2,    /* "roc" (the profile also files the plain lava rock tiles here) */
+    OM_RESOURCE_GROUND_SAND       = 4,    /* "san" */
+    OM_RESOURCE_GROUND_LAVA_ROCK  = 8,    /* "lav" (lava rock, its transitions to rock) */
+    OM_RESOURCE_GROUND_VEGETATION = 16,   /* "veg" */
+    OM_RESOURCE_GROUND_SNOW       = 32    /* "sno" */
+} om_resource_ground;
+
+/**
+ * Ground bits (om_resource_ground) of every entry of a tile mapping table, so
+ * a map's cells get theirs by mapping index: fill and decoration tiles their
+ * ground, transition tiles both grounds (a rock/sand tile counts as sand),
+ * cliff tiles their family, other tiles of a known tileset every ground that
+ * tileset holds, tiles of tilesets the profile does not know 0. Returns the
+ * number written (mapping_count), 0 for bad input.
+ */
+OM_API int OM_CALL om_resource_tile_grounds(const om_profile* profile, const om_mapping* mappings,
+                                            int32_t mapping_count, uint8_t* out);
 
 typedef struct om_resource_settings om_resource_settings;
 typedef struct om_resources om_resources;
@@ -757,6 +781,9 @@ OM_API void OM_CALL om_resource_set_seed(om_resource_settings* settings, uint64_
  *   cell_types  : width*height Outpost 2 cell types, row by row
  *   blocked     : width*height bytes, nonzero = no building window here
  *                 (lava-possible cells, blight, reserved ground, ...), or NULL
+ *   grounds     : width*height ground bits (om_resource_ground; from
+ *                 om_resource_tile_grounds by each cell's mapping index), or
+ *                 NULL = no ground rule (cell types only)
  *   spawns_xy   : spawn_count (x, y) pairs, or NULL with spawn_count 0 (then
  *                 all sites go into the largest passable region)
  *   settings    : NULL = defaults
@@ -766,15 +793,18 @@ OM_API void OM_CALL om_resource_set_seed(om_resource_settings* settings, uint64_
  * om_resources_free.
  */
 OM_API om_resources* OM_CALL om_resources_place(int32_t width, int32_t height, const uint8_t* cell_types,
-                                                const uint8_t* blocked, const int32_t* spawns_xy,
+                                                const uint8_t* blocked, const uint8_t* grounds,
+                                                const int32_t* spawns_xy,
                                                 int32_t spawn_count, const om_resource_settings* settings,
                                                 char* err, size_t err_size);
 /**
  * Places resources on a generated map (classic or learned): its cell types
- * and spawns; its lava-possible zones and volcanoes are blocked. Pass the
- * map's seed with om_resource_set_seed, so the sites follow the map seed.
+ * and spawns; its lava-possible zones and volcanoes are blocked; the grounds
+ * come from its tiles through `profile` (the one it was generated with; NULL
+ * = no ground rule). Pass the map's seed with om_resource_set_seed, so the
+ * sites follow the map seed.
  */
-OM_API om_resources* OM_CALL om_mapgen_place_resources(const om_mapgen_result* map,
+OM_API om_resources* OM_CALL om_mapgen_place_resources(const om_profile* profile, const om_mapgen_result* map,
                                                        const om_resource_settings* settings, char* err,
                                                        size_t err_size);
 OM_API void OM_CALL om_resources_free(om_resources* resources);

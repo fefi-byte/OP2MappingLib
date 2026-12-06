@@ -6,7 +6,8 @@
 // Every site is checked against the rules on its own here (not with the
 // library's code): building window buildable and free, reachable from every
 // spawn (4-connected regions, world maps wrap), off the spawns' free circles
-// and blocked cells, spacing per kind; plus determinism and the counts.
+// and blocked cells, spacing per kind, ground under vents and fumaroles
+// (rock / lava rock only; no sand); plus determinism and the counts.
 #include "op2maplib/op2maplib.h"
 
 #include <chrono>
@@ -52,7 +53,7 @@ static unsigned long long hashSites(const std::vector<om_resource>& v) {
 
 struct MapIn {
     int w = 0, h = 0;
-    std::vector<uint8_t> cells, blocked;
+    std::vector<uint8_t> cells, blocked, grounds;   // grounds: om_resource_ground bits, empty = none
     std::vector<int32_t> spawns;
 };
 
@@ -93,6 +94,15 @@ static int verify(const MapIn& m, const std::vector<om_resource>& sites, double 
                     if (owner[c] >= 0 && owner[c] != static_cast<int>(i)) { ++bad; std::printf("  site %zu: window overlaps site %d\n", i, owner[c]); }
                     owner[c] = static_cast<int>(i);
                 }
+            // Ground under the building's two cells (the site is one of them).
+            if (!m.grounds.empty() && s.kind >= OM_RESOURCE_MAGMA_VENT)
+                for (int x = x0 + 1; x <= x0 + 2; ++x) {
+                    const unsigned gb = m.grounds[idx(x, s.y)];
+                    const bool ok = s.kind == OM_RESOURCE_MAGMA_VENT
+                                        ? gb != 0 && (gb & ~unsigned(OM_RESOURCE_GROUND_ROCK | OM_RESOURCE_GROUND_LAVA_ROCK)) == 0
+                                        : gb != 0 && (gb & OM_RESOURCE_GROUND_SAND) == 0;
+                    if (!ok) { ++bad; std::printf("  site %zu (kind %d): ground %u at %d,%d\n", i, s.kind, gb, x, s.y); }
+                }
         }
         const int g = s.kind <= 1 ? 0 : s.kind - 1;
         for (size_t j = 0; j < i; ++j) {
@@ -111,12 +121,26 @@ static int verify(const MapIn& m, const std::vector<om_resource>& sites, double 
     return bad;
 }
 
-static MapIn fromResult(const om_mapgen_result* r) {
+// Ground bits of the profile's standard mapping table.
+static std::vector<uint8_t> standardGrounds(const om_profile* p) {
+    const int n = om_profile_standard_mapping_count(p);
+    std::vector<om_mapping> maps(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) om_profile_standard_mapping(p, i, &maps[static_cast<size_t>(i)]);
+    std::vector<uint8_t> g(static_cast<size_t>(n), 0);
+    om_resource_tile_grounds(p, maps.data(), n, g.data());
+    return g;
+}
+
+static MapIn fromResult(const om_mapgen_result* r, const std::vector<uint8_t>& stdGrounds) {
     MapIn m;
     m.w = om_mapgen_width(r);
     m.h = om_mapgen_height(r);
     m.cells.resize(static_cast<size_t>(m.w) * m.h);
     om_mapgen_get_cell_types(r, m.cells.data(), m.w * m.h);
+    std::vector<uint16_t> tiles(m.cells.size());
+    om_mapgen_get_tiles(r, tiles.data(), m.w * m.h);
+    m.grounds.resize(m.cells.size());
+    for (size_t i = 0; i < tiles.size(); ++i) m.grounds[i] = tiles[i] < stdGrounds.size() ? stdGrounds[tiles[i]] : 0;
     m.blocked.assign(m.cells.size(), 0);
     for (int z = 0; z < om_mapgen_lava_zone_count(r); ++z) {
         std::vector<int32_t> xy(static_cast<size_t>(om_mapgen_lava_zone_size(r, z)) * 2);
@@ -149,6 +173,65 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double defSpacing[3] = {5, 10, 10};
+    const std::vector<uint8_t> stdGrounds = standardGrounds(p);
+
+    // --- Tile grounds -----------------------------------------------------------
+    // Checked against the blend module's own reading of the profile: a fill or
+    // decoration tile has exactly its ground's bit, a transition tile two bits
+    // including the ground the blend map gives the cell.
+    std::printf("tile grounds\n");
+    {
+        const int n = static_cast<int>(stdGrounds.size());
+        CHECK(n == 2017);
+        std::vector<om_mapping> maps(static_cast<size_t>(n));
+        std::vector<uint16_t> row(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            om_profile_standard_mapping(p, i, &maps[static_cast<size_t>(i)]);
+            row[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
+        }
+        om_blend_map* bm = om_blend_create(p, n, 1, maps.data(), n, row.data(), err, sizeof err);
+        CHECK(bm != nullptr);
+        auto bitOfGround = [&](int g) -> unsigned {
+            const char* id = om_profile_ground_id(p, g);
+            const std::string s = id ? id : "";
+            if (s == "mud") return OM_RESOURCE_GROUND_MUD;
+            if (s == "roc") return OM_RESOURCE_GROUND_ROCK;
+            if (s == "san") return OM_RESOURCE_GROUND_SAND;
+            if (s == "lav") return OM_RESOURCE_GROUND_LAVA_ROCK;
+            if (s == "veg") return OM_RESOURCE_GROUND_VEGETATION;
+            if (s == "sno") return OM_RESOURCE_GROUND_SNOW;
+            return 0;
+        };
+        int fills = 0, trans = 0, others = 0, unknown = 0, wrong = 0;
+        for (int i = 0; i < n && bm; ++i) {
+            const unsigned gb = stdGrounds[static_cast<size_t>(i)];
+            const int role = om_blend_tile_role(bm, i, 0);
+            const unsigned want = bitOfGround(om_blend_ground_at(bm, i, 0));
+            int bits = 0;
+            for (unsigned v = gb; v; v &= v - 1) ++bits;
+            if (role == OM_TILE_FILL || role == OM_TILE_GROUND) {
+                ++fills;
+                if (gb != want) ++wrong;
+            } else if (role == OM_TILE_TRANSITION) {
+                ++trans;
+                if (!(gb & want) || bits != 2) ++wrong;
+            } else {
+                ++others;
+                if (!gb) ++unknown;
+            }
+        }
+        CHECK(wrong == 0);
+        std::printf("  %d fill/decoration, %d transition, %d other tiles (%d of unknown ground), %d wrong\n", fills,
+                    trans, others, unknown, wrong);
+        om_blend_free(bm);
+        // Names are case-insensitive; unknown tilesets give 0.
+        const om_mapping odd[3] = {{"WELL0008", 0}, {"nonsense", 0}, {"well0004", 120}};
+        uint8_t g3[3] = {99, 99, 99};
+        CHECK(om_resource_tile_grounds(p, odd, 3, g3) == 3);
+        CHECK(g3[0] == OM_RESOURCE_GROUND_SAND && g3[1] == 0);
+        CHECK(g3[2] == (OM_RESOURCE_GROUND_ROCK | OM_RESOURCE_GROUND_LAVA_ROCK));   // a lava rock / rock transition
+        CHECK(om_resource_tile_grounds(nullptr, odd, 3, g3) == 0);
+    }
 
     // --- Settings ------------------------------------------------------------
     std::printf("settings\n");
@@ -162,8 +245,8 @@ int main(int argc, char** argv) {
         CHECK(om_resource_set(s, "nonsense", 1) == -1 && om_resource_get(s, "nonsense") == 0);
         CHECK(om_resource_set(nullptr, "ore_count", 1) == -1);
         om_resource_settings_free(s);
-        CHECK(om_resources_place(0, 10, nullptr, nullptr, nullptr, 0, nullptr, err, sizeof err) == nullptr && err[0]);
-        CHECK(om_mapgen_place_resources(nullptr, nullptr, err, sizeof err) == nullptr && err[0]);
+        CHECK(om_resources_place(0, 10, nullptr, nullptr, nullptr, nullptr, 0, nullptr, err, sizeof err) == nullptr && err[0]);
+        CHECK(om_mapgen_place_resources(p, nullptr, nullptr, err, sizeof err) == nullptr && err[0]);
         CHECK(om_resources_count(nullptr) == 0 && om_resources_stat(nullptr, "missing") == 0);
     }
 
@@ -187,7 +270,7 @@ int main(int argc, char** argv) {
         m.spawns = {10, 10, 20, 54};   // both left of the wall: the pocket x > 41 is out of reach
         om_resource_settings* s = om_resource_settings_create();
         om_resource_set_seed(s, 42);
-        om_resources* r = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), m.spawns.data(), 2, s, err,
+        om_resources* r = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), nullptr, m.spawns.data(), 2, s, err,
                                              sizeof err);
         CHECK(r != nullptr);
         const auto sites = sitesOf(r);
@@ -201,33 +284,93 @@ int main(int argc, char** argv) {
             if (x.spawn >= 0) ++fair[x.spawn];
         CHECK(fair[0] == 3 && fair[1] == 3);
         // Determinism: same input and seed, same sites; another seed, other sites.
-        om_resources* r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), m.spawns.data(), 2, s, err,
+        om_resources* r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), nullptr, m.spawns.data(), 2, s, err,
                                               sizeof err);
         CHECK(hashSites(sitesOf(r2)) == hashSites(sites));
         om_resources_free(r2);
         om_resource_set_seed(s, 43);
-        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), m.spawns.data(), 2, s, err, sizeof err);
+        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), nullptr, m.spawns.data(), 2, s, err, sizeof err);
         CHECK(hashSites(sitesOf(r2)) != hashSites(sites));
         om_resources_free(r2);
         // The spawns cut apart: reported, nothing goes beyond the first spawn's region.
         const int32_t apart[4] = {10, 10, 52, 30};
-        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), apart, 2, s, err, sizeof err);
+        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), nullptr, apart, 2, s, err, sizeof err);
         CHECK(r2 && om_resources_stat(r2, "spawns_connected") == 0);
         for (const auto& x : sitesOf(r2)) CHECK(x.x < 40);
         om_resources_free(r2);
         // Yield left to the mission; richness 1 = all 3 bars.
         om_resource_set(s, "ore_yield_by_mission", 1);
-        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), m.spawns.data(), 2, s, err, sizeof err);
+        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), nullptr, m.spawns.data(), 2, s, err, sizeof err);
         for (const auto& x : sitesOf(r2)) CHECK(x.yield == -1 && x.variant == -1);
         om_resources_free(r2);
         om_resource_set(s, "ore_yield_by_mission", 0);
         om_resource_set(s, "ore_richness", 1);
-        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), m.spawns.data(), 2, s, err, sizeof err);
+        r2 = om_resources_place(64, 64, m.cells.data(), m.blocked.data(), nullptr, m.spawns.data(), 2, s, err, sizeof err);
         for (const auto& x : sitesOf(r2))
             if (x.kind <= 1) CHECK(x.yield == 0 && x.variant >= 0 && x.variant <= 2);
             else CHECK(x.yield == -1);
         om_resources_free(r2);
         std::printf("  %zu sites, hash %016llx\n", sites.size(), hashSites(sites));
+        om_resources_free(r);
+        om_resource_settings_free(s);
+    }
+
+    // --- Ground rule: vents on rock / lava rock only, fumaroles never on sand ---
+    std::printf("ground rule\n");
+    {
+        // Bands across a flat map: sand | mud | rock | lava rock | rock/sand mix.
+        MapIn m;
+        m.w = 128;
+        m.h = 64;
+        m.cells.assign(128 * 64, 0);
+        m.grounds.assign(128 * 64, 0);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 128; ++x) {
+                uint8_t g = OM_RESOURCE_GROUND_SAND;
+                if (x >= 30) g = OM_RESOURCE_GROUND_MUD;
+                if (x >= 55) g = OM_RESOURCE_GROUND_ROCK;
+                if (x >= 80) g = OM_RESOURCE_GROUND_LAVA_ROCK;
+                if (x >= 105) g = OM_RESOURCE_GROUND_ROCK | OM_RESOURCE_GROUND_SAND;
+                m.grounds[static_cast<size_t>(y) * 128 + x] = g;
+            }
+        m.spawns = {64, 32};
+        om_resource_settings* s = om_resource_settings_create();
+        om_resource_set(s, "vents_count", 8);
+        om_resource_set(s, "fumaroles_count", 8);
+        om_resource_set(s, "fair_vents", 1);
+        om_resource_set(s, "fair_fumaroles", 1);
+        om_resource_set(s, "ore_count", 40);
+        om_resource_set_seed(s, 5);
+        om_resources* r = om_resources_place(128, 64, m.cells.data(), nullptr, m.grounds.data(), m.spawns.data(), 1,
+                                             s, err, sizeof err);
+        CHECK(r != nullptr);
+        const auto sites = sitesOf(r);
+        CHECK(verify(m, sites, 6, 2, false, defSpacing) == 0);
+        int vents = 0, fums = 0, oreSand = 0;
+        for (const auto& x : sites) {
+            if (x.kind == OM_RESOURCE_MAGMA_VENT) { ++vents; CHECK(x.x >= 55 && x.x < 105); }
+            if (x.kind == OM_RESOURCE_FUMAROLE) { ++fums; CHECK(x.x >= 30 && x.x < 105); }
+            if (x.kind <= OM_RESOURCE_RARE_ORE && x.x < 30) ++oreSand;
+        }
+        CHECK(vents == 4 && fums == 4 && om_resources_stat(r, "missing") == 0 && om_resources_stat(r, "fair_missing") == 0);
+        CHECK(oreSand > 0);   // ore has no ground rule
+        // Without the ground layer the same call may use sand: the rule comes from the grounds only.
+        om_resources* r2 = om_resources_place(128, 64, m.cells.data(), nullptr, nullptr, m.spawns.data(), 1, s, err,
+                                              sizeof err);
+        bool sandVent = false;
+        for (const auto& x : sitesOf(r2)) sandVent = sandVent || (x.kind >= OM_RESOURCE_MAGMA_VENT && (x.x < 55 || x.x >= 105));
+        CHECK(sandVent);
+        om_resources_free(r2);
+        // All sand: no vent, no fumarole; reported as missing (fair ones too). Unknown ground (0): the same.
+        for (uint8_t g : {uint8_t(OM_RESOURCE_GROUND_SAND), uint8_t(0)}) {
+            std::vector<uint8_t> all(m.grounds.size(), g);
+            r2 = om_resources_place(128, 64, m.cells.data(), nullptr, all.data(), m.spawns.data(), 1, s, err, sizeof err);
+            CHECK(om_resources_stat(r2, "placed_vents") == 0 && om_resources_stat(r2, "placed_fumaroles") == 0);
+            CHECK(om_resources_stat(r2, "placed_common") > 0);
+            CHECK(om_resources_stat(r2, "missing") == 8 && om_resources_stat(r2, "fair_missing") == 2);
+            om_resources_free(r2);
+        }
+        std::printf("  %zu sites, vents %d, fumaroles %d, ore on sand %d\n", sites.size(), vents, fums, oreSand);
         om_resources_free(r);
         om_resource_settings_free(s);
     }
@@ -244,14 +387,14 @@ int main(int argc, char** argv) {
         om_resource_settings* s = om_resource_settings_create();
         om_resource_set(s, "ore_count", 40);
         om_resource_set(s, "wrap_x", 0);
-        om_resources* r = om_resources_place(512, 64, m.cells.data(), nullptr, m.spawns.data(), 1, s, err, sizeof err);
+        om_resources* r = om_resources_place(512, 64, m.cells.data(), nullptr, nullptr, m.spawns.data(), 1, s, err, sizeof err);
         bool right = false;
         for (const auto& x : sitesOf(r)) right = right || x.x > 256;
         CHECK(!right);   // without wrap the right half is out of reach
         CHECK(verify(m, sitesOf(r), 6, 2, false, defSpacing) == 0);
         om_resources_free(r);
         om_resource_set(s, "wrap_x", -1);   // auto: 512 wide wraps
-        r = om_resources_place(512, 64, m.cells.data(), nullptr, m.spawns.data(), 1, s, err, sizeof err);
+        r = om_resources_place(512, 64, m.cells.data(), nullptr, nullptr, m.spawns.data(), 1, s, err, sizeof err);
         right = false;
         bool seam = false;
         for (const auto& x : sitesOf(r)) {
@@ -297,11 +440,11 @@ int main(int argc, char** argv) {
                 om_mapgen_result* g = om_mapgen_generate(p, ms, err, sizeof err);
                 CHECK(g != nullptr);
                 if (!g) { om_mapgen_settings_free(ms); continue; }
-                const MapIn m = fromResult(g);
+                const MapIn m = fromResult(g, stdGrounds);
                 om_resource_settings* s = om_resource_settings_create();
                 om_resource_set_seed(s, seed);
                 const auto t0 = std::chrono::steady_clock::now();
-                om_resources* r = om_mapgen_place_resources(g, s, err, sizeof err);
+                om_resources* r = om_mapgen_place_resources(p, g, s, err, sizeof err);
                 const double ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 CHECK(r != nullptr);
                 const auto sites = sitesOf(r);
@@ -314,7 +457,7 @@ int main(int argc, char** argv) {
                     CHECK(om_resources_stat(r, "missing") == 0);
                     CHECK(om_resources_stat(r, "fair_missing") == 0);
                 }
-                om_resources* r2 = om_mapgen_place_resources(g, s, err, sizeof err);
+                om_resources* r2 = om_mapgen_place_resources(p, g, s, err, sizeof err);
                 CHECK(hashSites(sitesOf(r2)) == hashSites(sites));
                 om_resources_free(r2);
                 std::printf("  %-8s %4dx%-3d seed %llu: %3zu sites (common %d rare %d vents %d fumaroles %d), "
@@ -343,7 +486,7 @@ int main(int argc, char** argv) {
         om_mapgen_result* g = om_mapgen_generate(p, ms, err, sizeof err);
         om_resource_settings* s = om_resource_settings_create();
         om_resource_set_seed(s, 9);
-        om_resources* r = om_mapgen_place_resources(g, s, err, sizeof err);
+        om_resources* r = om_mapgen_place_resources(p, g, s, err, sizeof err);
         char hex[32];
         std::snprintf(hex, sizeof hex, "%016llx", hashSites(sitesOf(r)));
         const std::string prof = argv[1];

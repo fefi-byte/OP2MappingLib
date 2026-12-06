@@ -16,6 +16,15 @@
 // (cluster) or the best of a few random candidates far from the others
 // (spread). A final scan over all candidates finds room whenever there is any.
 //
+// Ground (oml#25, user rule 06.12.): a magma vent and the two cells of its
+// Magma Well lie on rock or lava rock only; a fumarole and its Geothermal
+// Plant never touch sand. The ground of a cell comes from its tile
+// (om_resource_tile_grounds: the profile's grounds of fill, decoration and
+// transition tiles, cliff families, the tileset's grounds for tiles the
+// profile does not list); cells of unknown ground take neither. Ore beacons
+// have no ground rule. Without a ground layer (grounds NULL) only the cell
+// types count.
+//
 // All randomness comes from one om::Rng in a fixed order; no threads, no
 // floating point that could differ between compilers (integer distances, one
 // double comparison per draw), so the sites are the same everywhere.
@@ -30,6 +39,8 @@
 #include <deque>
 #include <exception>
 #include <string>
+#include <cctype>
+#include <unordered_map>
 #include <vector>
 
 struct om_mapgen_result {
@@ -103,9 +114,10 @@ int clampInt(double v, int lo, int hi) {
 
 class Placer {
 public:
-    Placer(int w, int h, const uint8_t* cellTypes, const uint8_t* blocked, std::vector<std::pair<int, int>> spawns,
-           const Settings& s)
-        : w_(w), h_(h), ct_(cellTypes), blocked_(blocked), spawns_(std::move(spawns)), s_(s), rng_(s.seed) {
+    Placer(int w, int h, const uint8_t* cellTypes, const uint8_t* blocked, const uint8_t* grounds,
+           std::vector<std::pair<int, int>> spawns, const Settings& s)
+        : w_(w), h_(h), ct_(cellTypes), blocked_(blocked), grounds_(grounds), spawns_(std::move(spawns)), s_(s),
+          rng_(s.seed) {
         wrap_ = s.wrapX < 0 ? (w >= 512) : (s.wrapX >= 0.5);
         passMask_ = om_cell_types_passable_mask();
     }
@@ -152,6 +164,7 @@ private:
     int w_, h_;
     const uint8_t* ct_;
     const uint8_t* blocked_;
+    const uint8_t* grounds_;          // ground bits per cell (om_resource_ground), or null
     std::vector<std::pair<int, int>> spawns_;
     Settings s_;
     om::Rng rng_;
@@ -159,9 +172,10 @@ private:
     uint32_t passMask_ = 0;
     std::vector<int> label_;          // region per cell (4-connected passable), -1 = none
     int main_ = -1;                   // region of the sites
-    std::vector<uint8_t> base_;       // per cell: sides whose window is buildable (bits 0, 1)
+    std::vector<uint8_t> base_[3];    // per group and cell: sides whose window is buildable and whose
+                                      // building cells have the group's ground (bits 0, 1)
     std::vector<uint8_t> used_;       // window cells taken by placed sites
-    std::vector<int> cand_;           // cells with base_ != 0, row by row
+    std::vector<int> cand_[3];        // per group: cells with base_ != 0, row by row
     std::vector<int> field_;          // per site: its field, -1 = none (fair)
     std::vector<int> fieldSize_;      // per field: sites in it
     std::vector<std::vector<int>> dist_;   // per spawn: driving distance, -1 unreachable
@@ -284,29 +298,42 @@ private:
             const int i = index(x, y);
             return i >= 0 && ok[i] != 0;
         };
-        base_.assign(n, 0);
+        for (auto& b : base_) b.assign(n, 0);
         used_.assign(n, 0);
         for (int y = 0; y < h_; ++y)
             for (int x = 0; x < w_; ++x) {
-                uint8_t bits = 0;
+                const size_t c = static_cast<size_t>(y) * w_ + x;
                 for (int b = 0; b < 2; ++b) {
                     bool all = true;
                     const int x0 = windowLeft(x, b);
                     for (int yy = y - 1; yy <= y + 1 && all; ++yy)
                         for (int xx = x0; xx < x0 + 4 && all; ++xx) all = okAt(xx, yy);
-                    if (all) bits |= static_cast<uint8_t>(1u << b);
+                    if (!all) continue;
+                    // The building's two cells (middle row, window columns 1 and 2) hold the site.
+                    for (int g = 0; g < 3; ++g)
+                        if (groundOk(g, index(x0 + 1, y)) && groundOk(g, index(x0 + 2, y)))
+                            base_[g][c] |= static_cast<uint8_t>(1u << b);
                 }
-                base_[static_cast<size_t>(y) * w_ + x] = bits;
-                if (bits) cand_.push_back(y * w_ + x);
+                for (int g = 0; g < 3; ++g)
+                    if (base_[g][c]) cand_[g].push_back(static_cast<int>(c));
             }
     }
 
-    // Sides still free at cell c (base sides whose window holds no other site).
-    int freeSides(int c) const {
+    // The ground rule of a group for one building cell (see the top of the file).
+    bool groundOk(int group, int i) const {
+        if (!grounds_ || group == kOre) return true;
+        const unsigned g = grounds_[i];
+        if (!g) return false;   // unknown ground
+        if (group == kVents) return (g & ~unsigned(OM_RESOURCE_GROUND_ROCK | OM_RESOURCE_GROUND_LAVA_ROCK)) == 0;
+        return (g & unsigned(OM_RESOURCE_GROUND_SAND)) == 0;
+    }
+
+    // Sides still free at cell c for the group (base sides whose window holds no other site).
+    int freeSides(int c, int group) const {
         const int x = c % w_, y = c / w_;
         int bits = 0;
         for (int b = 0; b < 2; ++b) {
-            if (!(base_[c] & (1u << b))) continue;
+            if (!(base_[group][c] & (1u << b))) continue;
             bool free = true;
             const int x0 = windowLeft(x, b);
             for (int yy = y - 1; yy <= y + 1 && free; ++yy)
@@ -329,7 +356,7 @@ private:
     }
 
     bool valid(int c, int kind) const {
-        if (!freeSides(c)) return false;
+        if (!freeSides(c, groupOf(kind))) return false;
         const double sp = std::max(0.0, s_.spacing[groupOf(kind)]);
         const long long sp2 = static_cast<long long>(std::ceil(sp * sp));
         const long long d = nearestSame(c, groupOf(kind));
@@ -348,7 +375,7 @@ private:
         r.kind = kind;
         r.x = c % w_;
         r.y = c / w_;
-        r.sides = freeSides(c);
+        r.sides = freeSides(c, groupOf(kind));
         r.spawn = spawn;
         r.yield = -1;
         r.variant = -1;
@@ -371,10 +398,11 @@ private:
     }
 
     bool placeOne(int kind) {
-        if (cand_.empty()) return false;
         const int g = groupOf(kind);
+        const std::vector<int>& cand = cand_[g];
+        if (cand.empty()) return false;
         const double cl = std::min(1.0, std::max(0.0, s_.cluster[g]));
-        const int64_t n = static_cast<int64_t>(cand_.size());
+        const int64_t n = static_cast<int64_t>(cand.size());
         // Cluster: next to a random site of the same group whose field is not
         // full yet (fair sites start no field, so fields form all over the map).
         const int maxField = 2 + clampInt(cl * 6, 0, 6);
@@ -392,7 +420,7 @@ private:
                 const int dy = static_cast<int>(rng_.integers(-R, R + 1));
                 if (dx * dx + dy * dy > R * R) continue;
                 const int c = index(a.x + dx, a.y + dy);
-                if (c < 0 || !base_[c] || !valid(c, kind)) continue;
+                if (c < 0 || !base_[g][c] || !valid(c, kind)) continue;
                 put(c, kind, -1, af);
                 return true;
             }
@@ -402,7 +430,7 @@ private:
         int best = -1, found = 0;
         long long bestD = -2;
         for (int t = 0; t < 200 && found < k; ++t) {
-            const int c = cand_[static_cast<size_t>(rng_.integers(0, n))];
+            const int c = cand[static_cast<size_t>(rng_.integers(0, n))];
             if (!valid(c, kind)) continue;
             ++found;
             long long d = nearestSame(c, g);
@@ -413,7 +441,7 @@ private:
             // Crowded: scan all candidates from a random start, take the first that fits.
             const int64_t s = rng_.integers(0, n);
             for (int64_t i = 0; i < n && best < 0; ++i) {
-                const int c = cand_[static_cast<size_t>((s + i) % n)];
+                const int c = cand[static_cast<size_t>((s + i) % n)];
                 if (valid(c, kind)) best = c;
             }
         }
@@ -430,7 +458,7 @@ private:
         // Per spawn: candidates within reach (and not too near, so the start
         // keeps its room) and strictly closer to it than to any other spawn.
         std::vector<std::vector<int>> own(static_cast<size_t>(ns));
-        for (int c : cand_) {
+        for (int c : cand_[kOre]) {   // every buildable window; valid() checks the kind's ground
             for (int s = 0; s < ns; ++s) {
                 const int d = dist_[s][c];
                 if (d < nearest || d > reach) continue;
@@ -495,15 +523,83 @@ struct om_resources {
 
 namespace {
 
+// Ground bit of a profile ground id (om_resource_ground), 0 for others.
+uint8_t groundBit(const std::string& id) {
+    if (id == "mud") return OM_RESOURCE_GROUND_MUD;
+    if (id == "roc") return OM_RESOURCE_GROUND_ROCK;
+    if (id == "san") return OM_RESOURCE_GROUND_SAND;
+    if (id == "lav") return OM_RESOURCE_GROUND_LAVA_ROCK;
+    if (id == "veg") return OM_RESOURCE_GROUND_VEGETATION;
+    if (id == "sno") return OM_RESOURCE_GROUND_SNOW;
+    return 0;
+}
+
+// Ground bits per (tileset, image) of a profile (om_resource_tile_grounds):
+// fill and decoration tiles their ground, transition tiles both grounds,
+// cliff tiles their family; other tiles of a known tileset every ground that
+// tileset holds; tiles of unknown tilesets 0.
+class TileGrounds {
+public:
+    explicit TileGrounds(const om::Profile& p) : p_(p), tileset_(p.tilesets.size(), 0) {
+        auto bitOf = [&](int g) {
+            return g >= 0 && g < static_cast<int>(p.grounds.size()) ? groundBit(p.grounds[static_cast<size_t>(g)].id) : uint8_t(0);
+        };
+        for (const om::ProfileTile& t : p.tiles) {
+            uint8_t b = bitOf(t.ground);
+            if (t.role == om::TileRole::Transition) b = static_cast<uint8_t>(b | bitOf(t.groundB));
+            if (t.tileset >= 0 && t.tileset < static_cast<int>(tileset_.size())) tileset_[static_cast<size_t>(t.tileset)] |= b;
+        }
+        for (const om::CliffTile& c : p.cliffs.tiles) {
+            const uint8_t b = c.family >= 0 && c.family < static_cast<int>(p.cliffs.families.size())
+                                  ? groundBit(p.cliffs.families[static_cast<size_t>(c.family)].id) : uint8_t(0);
+            cliff_.emplace(key(c.tileset, c.image), b);
+            if (c.tileset >= 0 && c.tileset < static_cast<int>(tileset_.size())) tileset_[static_cast<size_t>(c.tileset)] |= b;
+        }
+    }
+
+    uint8_t of(int tileset, int image) const {
+        if (tileset < 0 || tileset >= static_cast<int>(tileset_.size())) return 0;
+        const int t = p_.findTile(tileset, image);
+        if (t >= 0) {
+            const om::ProfileTile& pt = p_.tiles[static_cast<size_t>(t)];
+            uint8_t b = bit(pt.ground);
+            if (pt.role == om::TileRole::Transition) b = static_cast<uint8_t>(b | bit(pt.groundB));
+            return b;
+        }
+        const auto it = cliff_.find(key(tileset, image));
+        if (it != cliff_.end()) return it->second;
+        return tileset_[static_cast<size_t>(tileset)];
+    }
+
+    uint8_t ofName(const char* tileset, int image) const {
+        std::string n = tileset ? tileset : "";
+        for (char& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return of(p_.findTileset(n), image);
+    }
+
+private:
+    const om::Profile& p_;
+    std::vector<uint8_t> tileset_;
+    std::unordered_map<uint64_t, uint8_t> cliff_;
+
+    static uint64_t key(int ts, int img) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(ts)) << 32) | static_cast<uint32_t>(img);
+    }
+    uint8_t bit(int g) const {
+        return g >= 0 && g < static_cast<int>(p_.grounds.size()) ? groundBit(p_.grounds[static_cast<size_t>(g)].id) : uint8_t(0);
+    }
+};
+
 om_resources* place(int32_t width, int32_t height, const uint8_t* cellTypes, const uint8_t* blocked,
-                    std::vector<std::pair<int, int>> spawns, const Settings& s, char* err, size_t errSize) {
+                    const uint8_t* grounds, std::vector<std::pair<int, int>> spawns, const Settings& s, char* err,
+                    size_t errSize) {
     om::setError(err, errSize, "");
     if (width <= 0 || height <= 0 || !cellTypes) {
         om::setError(err, errSize, "bad map: size or cell types missing");
         return nullptr;
     }
     try {
-        Placer p(width, height, cellTypes, blocked, std::move(spawns), s);
+        Placer p(width, height, cellTypes, blocked, grounds, std::move(spawns), s);
         p.run();
         auto* r = new om_resources{};
         r->sites = std::move(p.sites_);
@@ -553,18 +649,31 @@ OM_API void OM_CALL om_resource_set_seed(om_resource_settings* settings, uint64_
     if (settings) settings->s.seed = seed;
 }
 
+OM_API int OM_CALL om_resource_tile_grounds(const om_profile* profile, const om_mapping* mappings,
+                                            int32_t mapping_count, uint8_t* out) {
+    if (!profile || !mappings || !out || mapping_count <= 0) return 0;
+    try {
+        const TileGrounds tg(profile->profile);
+        for (int32_t i = 0; i < mapping_count; ++i) out[i] = tg.ofName(mappings[i].tileset, mappings[i].image);
+        return mapping_count;
+    } catch (...) {
+        return 0;
+    }
+}
+
 OM_API om_resources* OM_CALL om_resources_place(int32_t width, int32_t height, const uint8_t* cell_types,
-                                                const uint8_t* blocked, const int32_t* spawns_xy,
+                                                const uint8_t* blocked, const uint8_t* grounds,
+                                                const int32_t* spawns_xy,
                                                 int32_t spawn_count, const om_resource_settings* settings,
                                                 char* err, size_t err_size) {
     std::vector<std::pair<int, int>> spawns;
     if (spawns_xy)
         for (int i = 0; i < spawn_count; ++i) spawns.emplace_back(spawns_xy[2 * i], spawns_xy[2 * i + 1]);
-    return place(width, height, cell_types, blocked, std::move(spawns), settings ? settings->s : Settings{}, err,
-                 err_size);
+    return place(width, height, cell_types, blocked, grounds, std::move(spawns), settings ? settings->s : Settings{},
+                 err, err_size);
 }
 
-OM_API om_resources* OM_CALL om_mapgen_place_resources(const om_mapgen_result* map,
+OM_API om_resources* OM_CALL om_mapgen_place_resources(const om_profile* profile, const om_mapgen_result* map,
                                                        const om_resource_settings* settings, char* err,
                                                        size_t err_size) {
     if (!map || map->result.cells.w <= 0) {
@@ -584,9 +693,28 @@ OM_API om_resources* OM_CALL om_mapgen_place_resources(const om_mapgen_result* m
                 const int x = v.first + dx, y = v.second + dy;
                 if (x >= 0 && y >= 0 && x < w && y < h) blocked[static_cast<size_t>(y) * w + x] = 1;
             }
+    // Ground per cell from its tile (mapping indices into the profile's standard mapping table).
+    std::vector<uint8_t> grounds;
+    if (profile) {
+        grounds.assign(static_cast<size_t>(w) * h, 0);
+        try {
+            const om::Profile& pr = profile->profile;
+            const TileGrounds tg(pr);
+            std::vector<uint8_t> perMapping(pr.standardMapping.size());
+            for (size_t i = 0; i < perMapping.size(); ++i)
+                perMapping[i] = tg.of(pr.standardMapping[i].first, pr.standardMapping[i].second);
+            for (size_t i = 0; i < grounds.size() && i < res.tiles.v.size(); ++i) {
+                const int t = res.tiles.v[i];
+                if (t >= 0 && t < static_cast<int>(perMapping.size())) grounds[i] = perMapping[static_cast<size_t>(t)];
+            }
+        } catch (const std::exception& e) {
+            om::setError(err, err_size, e.what());
+            return nullptr;
+        }
+    }
     std::vector<std::pair<int, int>> spawns(res.spawns.begin(), res.spawns.end());
-    return place(w, h, res.cells.v.data(), blocked.data(), std::move(spawns), settings ? settings->s : Settings{},
-                 err, err_size);
+    return place(w, h, res.cells.v.data(), blocked.data(), profile ? grounds.data() : nullptr, std::move(spawns),
+                 settings ? settings->s : Settings{}, err, err_size);
 }
 
 OM_API void OM_CALL om_resources_free(om_resources* resources) { delete resources; }

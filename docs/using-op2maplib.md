@@ -364,7 +364,7 @@ so a canyon full of plateaus takes a few seconds.
 
 ### Placing resources
 
-`om_resources_place` (any map: cell types, optional blocked cells, spawns) and
+`om_resources_place` (any map: cell types, optional blocked cells and grounds, spawns) and
 `om_mapgen_place_resources` (a generated map, classic or learned) spread
 mining beacons (common and rare ore), magma vents and fumaroles over a map:
 
@@ -373,7 +373,7 @@ om_resource_settings* rs = om_resource_settings_create();
 om_resource_set_seed(rs, map_seed);
 om_resource_set(rs, "ore_count", 12);        // per 128x128 cells
 om_resource_set(rs, "ore_cluster", 0.7);     // in fields rather than spread out
-om_resources* res = om_mapgen_place_resources(map, rs, err, sizeof err);
+om_resources* res = om_mapgen_place_resources(profile, map, rs, err, sizeof err);
 for (int i = 0; i < om_resources_count(res); ++i) {
     om_resource r;
     om_resources_get(res, i, &r);   // r.kind, r.x, r.y, r.yield (-1 = mission decides), r.sides, r.spawn
@@ -382,8 +382,14 @@ om_resources_free(res);
 om_resource_settings_free(rs);
 ```
 
-Python: `sites, stats = generated_map.place_resources(seed=s, ore_cluster=0.7)`
-or `op2maplib.place_resources(width, height, cell_types, spawns, blocked, seed, **settings)`.
+Python: `sites, stats = generated_map.place_resources(profile, seed=s, ore_cluster=0.7)`
+or `op2maplib.place_resources(width, height, cell_types, spawns, blocked, seed, grounds, **settings)`.
+
+For a map loaded elsewhere (for example in the editor) the grounds come from
+its tile mapping table: `om_resource_tile_grounds(profile, mappings, count,
+out)` (Python `tile_grounds(profile, [(tileset, image), ...])`) gives the
+ground bits of every mapping entry, and each cell takes the entry of its
+mapping index.
 
 The rules hold for every site:
 
@@ -397,6 +403,14 @@ The rules hold for every site:
   either of the building's cells (`sides` says which fit). Windows of
   different sites never overlap, and no window touches a spawn's free circle
   (`spawn_clearance`).
+- **Ground** (with grounds): a magma vent and both cells of its Magma Well
+  lie on rock or lava rock only; a fumarole and both cells of its Geothermal
+  Plant never touch sand. A cell's ground comes from its tile: fill and
+  decoration tiles their profile ground, transition tiles both grounds (a
+  rock/sand tile counts as sand), cliff tiles their family, other tiles of a
+  known tileset every ground that tileset holds; cells of unknown ground take
+  neither. Ore beacons have no ground rule. Kinds without room on their ground
+  show up in `missing` (and `fair_missing`).
 - **Fair** (default): every spawn first gets 2 common and 1 rare beacon (keys
   `fair_*`) at a driving distance between `fair_min` and `fair_reach`, closer
   to it than to any other spawn; spawns take turns, so no start takes
@@ -409,7 +423,7 @@ The rules hold for every site:
   by the C++ and Python tests). A 1024x512 map takes under 0.1 s.
 
 `tools/resources_preview.py <folder> [--learned]` draws a few maps with their
-sites.
+grounds and sites.
 
 ### Errors, threads and lifetime
 
