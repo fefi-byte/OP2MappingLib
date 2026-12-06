@@ -44,6 +44,7 @@ set(OP2MAPLIB_SOURCES
     src/mapgen/paths.cpp
     src/mapgen/relief.cpp
     src/mapgen/shape.cpp
+    src/mapgen/resources.cpp
 )
 
 # Optional GPU path of the learned generator (Vulkan compute, prototype, oml#19):
@@ -118,6 +119,14 @@ if(OP2MAPLIB_BUILD_TESTS)
         set_property(TARGET op2maplib_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     add_test(NAME blend COMMAND op2maplib_tests ${CMAKE_CURRENT_SOURCE_DIR}/profiles/op2.json)
+    # Resource placement (oml#25): reachability, building room, determinism, 64x64 .. 1024x512.
+    add_executable(op2maplib_resources_tests tests/resources_tests.cpp)
+    target_link_libraries(op2maplib_resources_tests PRIVATE op2maplib)
+    if(MSVC)
+        target_compile_options(op2maplib_resources_tests PRIVATE /W4 /utf-8)
+        set_property(TARGET op2maplib_resources_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    add_test(NAME resources COMMAND op2maplib_resources_tests ${CMAKE_CURRENT_SOURCE_DIR}/profiles/op2.json)
     # Timing of the learned generator (not a test): bench_learned profiles/op2.json 256 256
     add_executable(bench_learned tools/bench_learned.cpp)
     target_link_libraries(bench_learned PRIVATE op2maplib)

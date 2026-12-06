@@ -29,7 +29,9 @@ jobs:
           nice cmake --build build
 
       - name: C++ tests
-        run: nice build/bin/op2maplib_tests profiles/op2.json
+        run: |
+          nice build/bin/op2maplib_tests profiles/op2.json
+          nice build/bin/op2maplib_resources_tests profiles/op2.json
 
       - name: Python tests
         env:
@@ -39,6 +41,7 @@ jobs:
           nice python3 -I bindings/python/tests/test_blend.py
           nice python3 -I bindings/python/tests/test_cliffs.py
           nice python3 -I bindings/python/tests/test_mapgen.py
+          nice python3 -I bindings/python/tests/test_resources.py
 
   windows:
     needs: linux
@@ -76,3 +79,4 @@ jobs:
           export WINEPREFIX="$HOME/ci-cache-oml/wine-x86" WINEARCH=win32 WINEDEBUG=-all
           mkdir -p "$HOME/ci-cache-oml"
           nice wine build/bin/op2maplib_tests.exe profiles/op2.json
+          nice wine build/bin/op2maplib_resources_tests.exe profiles/op2.json

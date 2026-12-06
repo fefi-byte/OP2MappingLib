@@ -54,7 +54,9 @@ jobs:
           cmake --build build --config Release
 
       - name: C++ tests
-        run: build\bin\Release\op2maplib_tests.exe profiles\op2.json
+        run: |
+          build\bin\Release\op2maplib_tests.exe profiles\op2.json
+          build\bin\Release\op2maplib_resources_tests.exe profiles\op2.json
 
       - uses: actions/setup-python@v5
         with:
@@ -68,6 +70,7 @@ jobs:
           python -I bindings/python/tests/test_blend.py
           python -I bindings/python/tests/test_cliffs.py
           python -I bindings/python/tests/test_mapgen.py
+          python -I bindings/python/tests/test_resources.py
 
       - uses: microsoft/setup-msbuild@v2
 
@@ -117,7 +120,9 @@ jobs:
           cmake --build build --parallel
 
       - name: C++ tests
-        run: build/bin/op2maplib_tests profiles/op2.json
+        run: |
+          build/bin/op2maplib_tests profiles/op2.json
+          build/bin/op2maplib_resources_tests profiles/op2.json
 
       - uses: actions/setup-python@v5
         with:
@@ -128,6 +133,7 @@ jobs:
           python -I bindings/python/tests/test_blend.py
           python -I bindings/python/tests/test_cliffs.py
           python -I bindings/python/tests/test_mapgen.py
+          python -I bindings/python/tests/test_resources.py
 
   release:
     name: Release

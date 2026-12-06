@@ -1,0 +1,6 @@
+{
+  "description": "om_mapgen_place_resources (oml#25): map = om_mapgen_generate template plains 128x128, 4 spawns, seed 9; resources with default settings and seed 9. Hash: h = 1469598103934665603; for every site in order and every value of (kind, x, y, yield, variant, sides, spawn) as uint32: h ^= value; h *= 1099511628211 (mod 2^64) (tests/resources_tests.cpp hashSites).",
+  "map": {"template": "plains", "width": 128, "height": 128, "spawns": 4, "seed": 9},
+  "resource_seed": 9,
+  "hash": "ec721d2b6276a31b"
+}

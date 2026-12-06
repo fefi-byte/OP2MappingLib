@@ -8,6 +8,7 @@ Loads the op2maplib shared library and wraps its C API
                 draw cliffs
     Regions   - connected passable regions of a map (enclosed areas)
     MapGenerator / GeneratedMap - generate a whole map from a seed
+    place_resources / Resource - ore beacons, magma vents and fumaroles
 
 plus the helpers version() and snap_cliff_point().
 
@@ -55,7 +56,8 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 __all__ = ["LearnedModel", "LearnedQuality", "Profile", "BlendMap", "Change", "TileRole", "CliffSide", "Op2MapLibError", "version",
-           "snap_cliff_point", "Regions", "MapGenerator", "GeneratedMap", "Symmetry", "FeatureKind"]
+           "snap_cliff_point", "Regions", "MapGenerator", "GeneratedMap", "Symmetry", "FeatureKind",
+           "Resource", "ResourceKind", "place_resources"]
 
 
 class Op2MapLibError(RuntimeError):
@@ -98,6 +100,10 @@ class _Rect(ctypes.Structure):
     """om_rect: a rectangle in cells (x, y of the top-left cell; width, height)."""
     _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32),
                 ("width", ctypes.c_int32), ("height", ctypes.c_int32)]
+
+
+class _Resource(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_int32) for n in ("kind", "x", "y", "yield_", "variant", "sides", "spawn")]
 
 
 class _Change(ctypes.Structure):
@@ -247,6 +253,19 @@ def _load():
         "om_mapgen_sketch_size": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)]),
         "om_mapgen_get_sketch": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
                                                 ctypes.c_int32]),
+        "om_resource_settings_create": (P, []),
+        "om_resource_settings_free": (None, [P]),
+        "om_resource_set": (ctypes.c_int, [P, ctypes.c_char_p, ctypes.c_double]),
+        "om_resource_get": (ctypes.c_double, [P, ctypes.c_char_p]),
+        "om_resource_set_seed": (None, [P, ctypes.c_uint64]),
+        "om_resources_place": (P, [ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8),
+                                   ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32,
+                                   P, ctypes.c_char_p, ctypes.c_size_t]),
+        "om_mapgen_place_resources": (P, [P, P, ctypes.c_char_p, ctypes.c_size_t]),
+        "om_resources_free": (None, [P]),
+        "om_resources_count": (ctypes.c_int, [P]),
+        "om_resources_get": (ctypes.c_int, [P, ctypes.c_int, ctypes.POINTER(_Resource)]),
+        "om_resources_stat": (ctypes.c_double, [P, ctypes.c_char_p]),
     }
     for name, (res, args) in sig.items():
         fn = getattr(lib, name)
@@ -1086,3 +1105,111 @@ class GeneratedMap:
         return cls(w, ht, list(tiles), list(cells), lists[0], lists[1], zones, stats,
                    shares, feats, [_lib.om_mapgen_feature_report(h, k) for k in range(5)],
                    sw.value, sh.value, walls, grounds, dev, gr.value, cr.value)
+
+
+# --- Resources ------------------------------------------------------------------
+
+class ResourceKind:
+    """Resource kinds (om_resource_kind)."""
+    COMMON_ORE = 0   # mining beacon, common ore
+    RARE_ORE = 1     # mining beacon, rare ore
+    MAGMA_VENT = 2   # for a Magma Well
+    FUMAROLE = 3     # for a Geothermal Plant
+
+
+@dataclass
+class Resource:
+    """One placed site (om_resource).
+
+    yield_: Outpost 2 bar yield of a beacon, 0 = 3 bars, 1 = 2 bars, 2 = 1 bar,
+    -1 = left to the game or mission (vents and fumaroles always -1).
+    variant: beacon variant 0..2, -1 = left to the game.
+    sides: bit 0 = the 2x1 building fits on (x-1, x), bit 1 = on (x, x+1).
+    spawn: the spawn this site was placed for ("fair"), else -1.
+    """
+    kind: int
+    x: int
+    y: int
+    yield_: int
+    variant: int
+    sides: int
+    spawn: int
+
+
+_RESOURCE_STATS = ("wanted_common", "wanted_rare", "wanted_vents", "wanted_fumaroles", "placed_common",
+                   "placed_rare", "placed_vents", "placed_fumaroles", "missing", "spawns_connected",
+                   "fair_missing", "fair_spread")
+
+
+def place_resources(width: int, height: int, cell_types, spawns=(), blocked=None, seed: int = 1,
+                    **settings: float) -> tuple[list[Resource], dict[str, float]]:
+    """Places ore beacons, magma vents and fumaroles (om_resources_place).
+
+    Every site is reachable from every spawn and has room for its 2x1
+    building with a one-cell border (see op2maplib.h for the rules).
+
+    Args:
+        width, height: map size in cells.
+        cell_types: width*height Outpost 2 cell types, row by row.
+        spawns: (x, y) start positions; the sites lie in the first one's region.
+        blocked: width*height values, nonzero = no building here (lava-possible
+            cells, ...), or None.
+        seed: same input, settings and seed = same sites.
+        settings: numeric settings by key (ore_count=12, fair=0, ...).
+
+    Returns:
+        (sites, stats) with the statistics of om_resources_stat.
+
+    Raises:
+        Op2MapLibError: bad input or an unknown setting.
+    """
+    n = width * height
+    cells = (ctypes.c_uint8 * n)(*cell_types)
+    blk = (ctypes.c_uint8 * n)(*[1 if b else 0 for b in blocked]) if blocked is not None else None
+    sp = list(spawns)
+    xy = (ctypes.c_int32 * (2 * max(1, len(sp))))(*[v for p in sp for v in p])
+    st = _lib.om_resource_settings_create()
+    try:
+        for k, v in settings.items():
+            if _lib.om_resource_set(st, k.encode(), float(v)) != 0:
+                raise Op2MapLibError(f"unknown resource setting: {k}")
+        _lib.om_resource_set_seed(st, seed)
+        err = ctypes.create_string_buffer(512)
+        h = _lib.om_resources_place(width, height, cells, blk, xy, len(sp), st, err, len(err))
+        if not h:
+            raise Op2MapLibError(f"could not place resources: {err.value.decode(errors='replace')}")
+        try:
+            out = []
+            r = _Resource()
+            for i in range(_lib.om_resources_count(h)):
+                _lib.om_resources_get(h, i, ctypes.byref(r))
+                out.append(Resource(r.kind, r.x, r.y, r.yield_, r.variant, r.sides, r.spawn))
+            stats = {k: _lib.om_resources_stat(h, k.encode()) for k in _RESOURCE_STATS}
+            return out, stats
+        finally:
+            _lib.om_resources_free(h)
+    finally:
+        _lib.om_resource_settings_free(st)
+
+
+def _generated_place_resources(self, seed: int = 1, **settings: float):
+    """Places resources on this map (as om_mapgen_place_resources): its cell
+    types and spawns, with its lava-possible zones and the cells within 2 of
+    a volcano blocked. Pass the map's seed so the sites follow it.
+    Returns (sites, stats) as place_resources()."""
+    w, h = self.width, self.height
+    blocked = [0] * (w * h)
+    for zone in self.lava_zones:
+        for x, y in zone:
+            if 0 <= x < w and 0 <= y < h:
+                blocked[y * w + x] = 1
+    for vx, vy in self.volcanoes:
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                x, y = vx + dx, vy + dy
+                if 0 <= x < w and 0 <= y < h:
+                    blocked[y * w + x] = 1
+    return place_resources(w, h, self.cell_types, self.spawns, blocked, seed, **settings)
+
+
+GeneratedMap.place_resources = _generated_place_resources

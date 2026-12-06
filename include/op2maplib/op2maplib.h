@@ -667,6 +667,131 @@ OM_API int OM_CALL om_mapgen_sketch_size(const om_mapgen_result* result, int32_t
  */
 OM_API int OM_CALL om_mapgen_get_sketch(const om_mapgen_result* result, uint8_t* walls, uint8_t* grounds, int32_t max);
 
+/* ------------------------------------------------------------------------ */
+/* Resources: ore beacons, magma vents and fumaroles                         */
+/*                                                                           */
+/* Spreads mining beacons (common and rare ore), magma vents and fumaroles   */
+/* over a map (oml#25). Every site is reachable by vehicles from every start */
+/* (same 4-connected region of passable cells; world maps wrap in x) and has */
+/* room for its building with a one-cell border: Common/Rare Ore Mine, Magma */
+/* Well and Geothermal Plant are all 2x1, so a site needs a 4x3 window of    */
+/* buildable ground (fast, medium or slow passable or bulldozed; no cliff,   */
+/* wall, lava, tube or rubble) with the site under one of the building's two */
+/* cells, outside the spawns' free circles and off blocked cells (lava-      */
+/* possible zones). Sites never share building windows. Works on any map     */
+/* (cell types plus spawns) and on generator results (classic and learned).  */
+/* Single-threaded; same input, settings and seed give the same sites on     */
+/* every platform.                                                           */
+
+/** Resource kinds. */
+typedef enum om_resource_kind {
+    OM_RESOURCE_COMMON_ORE = 0,   /* mining beacon, common ore (mapMiningBeacon, ore type 0) */
+    OM_RESOURCE_RARE_ORE   = 1,   /* mining beacon, rare ore (ore type 1) */
+    OM_RESOURCE_MAGMA_VENT = 2,   /* mapMagmaVent, for a Magma Well */
+    OM_RESOURCE_FUMAROLE   = 3    /* mapFumarole, for a Geothermal Plant */
+} om_resource_kind;
+
+/** One placed site. */
+typedef struct om_resource {
+    int32_t kind;      /* om_resource_kind */
+    int32_t x, y;      /* the site's cell (beacon, vent or fumarole) */
+    int32_t yield;     /* ore: Outpost 2 bar yield 0 = 3 bars, 1 = 2 bars, 2 = 1 bar, -1 = left to the
+                          game or mission (random, or by difficulty); vents and fumaroles: -1 */
+    int32_t variant;   /* ore: beacon variant 0..2, -1 = left to the game; others -1 */
+    int32_t sides;     /* where the 2x1 building fits: bit 0 = on cells (x-1, x), the site under its
+                          right cell; bit 1 = on (x, x+1). At least one bit is set, and the 4x3
+                          windows of all set bits are buildable and free of other sites */
+    int32_t spawn;     /* index of the spawn this site was placed for (setting "fair"), else -1 */
+} om_resource;
+
+typedef struct om_resource_settings om_resource_settings;
+typedef struct om_resources om_resources;
+
+/** Settings with the defaults below. Free with om_resource_settings_free. */
+OM_API om_resource_settings* OM_CALL om_resource_settings_create(void);
+OM_API void OM_CALL om_resource_settings_free(om_resource_settings* settings);
+/**
+ * Sets a numeric setting. Returns 0, or -1 for an unknown key. Keys (default):
+ *   ore_count (10), vents_count (2), fumaroles_count (2)
+ *                           sites per 128x128 cells (scaled with the map area,
+ *                           rounded); ore_count counts common and rare beacons
+ *                           together, fair sites included
+ *   ore_cluster (0.3), vents_cluster (0.2), fumaroles_cluster (0.2)
+ *                           0 = spread evenly over the map .. 1 = in fields: the
+ *                           share of sites put near another site of the same kind
+ *                           (fields of up to 2 + 6 x cluster sites; they start
+ *                           away from the fair sites)
+ *   ore_spacing (5), vents_spacing (10), fumaroles_spacing (10)
+ *                           least distance in cells between two sites of that kind
+ *                           (beacons of both ores count as one kind)
+ *   rare_share (0.3)        share of rare ore among the beacons (originals: about 0.3)
+ *   ore_richness (0.5)      0 = mostly 1 bar .. 0.5 = 2 bars on average .. 1 = mostly
+ *                           3 bars (P(3 bars) = r^2, P(1 bar) = (1-r)^2)
+ *   ore_yield_by_mission (0) 1 = yield and variant -1: the mission decides at run
+ *                           time (for example by difficulty); ore_richness unused
+ *   fair (1)                1 = every spawn first gets its own sites near it, closer
+ *                           (by driving distance) to it than to any other spawn,
+ *                           round by round so no spawn takes another's room
+ *   fair_common (2), fair_rare (1), fair_vents (0), fair_fumaroles (0)
+ *                           sites per spawn with fair = 1
+ *   fair_reach (-1)         farthest driving distance of a fair site from its
+ *                           spawn, -1 = 2.5 x spawn_clearance + 10
+ *   fair_min (-1)           nearest driving distance of a fair site to its spawn,
+ *                           -1 = spawn_clearance + 4 (room for the start base)
+ *   spawn_clearance (6)     no building window within this distance of a spawn
+ *                           (the start's own building ground; the generator's
+ *                           setting of the same name)
+ *   edge_margin (2)         least distance of a building window to the map edge
+ *                           (in x not on maps that wrap)
+ *   wrap_x (-1)             1 = the left and right edges join (world maps), 0 = not,
+ *                           -1 = when the width is 512 or more
+ * The seed has its own setter (default 1).
+ */
+OM_API int OM_CALL om_resource_set(om_resource_settings* settings, const char* key, double value);
+/** Current value of a numeric setting, or 0 for an unknown key. */
+OM_API double OM_CALL om_resource_get(const om_resource_settings* settings, const char* key);
+OM_API void OM_CALL om_resource_set_seed(om_resource_settings* settings, uint64_t seed);
+
+/**
+ * Places resources on any map.
+ *   cell_types  : width*height Outpost 2 cell types, row by row
+ *   blocked     : width*height bytes, nonzero = no building window here
+ *                 (lava-possible cells, blight, reserved ground, ...), or NULL
+ *   spawns_xy   : spawn_count (x, y) pairs, or NULL with spawn_count 0 (then
+ *                 all sites go into the largest passable region)
+ *   settings    : NULL = defaults
+ * The sites lie in the region of the first spawn; if the spawns do not reach
+ * each other (stat "spawns_connected" 0) no site can reach all of them.
+ * Returns NULL with a message in err for bad input. Free with
+ * om_resources_free.
+ */
+OM_API om_resources* OM_CALL om_resources_place(int32_t width, int32_t height, const uint8_t* cell_types,
+                                                const uint8_t* blocked, const int32_t* spawns_xy,
+                                                int32_t spawn_count, const om_resource_settings* settings,
+                                                char* err, size_t err_size);
+/**
+ * Places resources on a generated map (classic or learned): its cell types
+ * and spawns; its lava-possible zones and volcanoes are blocked. Pass the
+ * map's seed with om_resource_set_seed, so the sites follow the map seed.
+ */
+OM_API om_resources* OM_CALL om_mapgen_place_resources(const om_mapgen_result* map,
+                                                       const om_resource_settings* settings, char* err,
+                                                       size_t err_size);
+OM_API void OM_CALL om_resources_free(om_resources* resources);
+/** Number of placed sites. */
+OM_API int OM_CALL om_resources_count(const om_resources* resources);
+/** Copies site `index` into out. Returns 1, or 0 if the index is out of range. */
+OM_API int OM_CALL om_resources_get(const om_resources* resources, int index, om_resource* out);
+/**
+ * Statistics: "wanted_<kind>" and "placed_<kind>" (kind = common, rare, vents,
+ * fumaroles), "missing" (wanted minus placed over all kinds; a crowded map
+ * has no room for more), "spawns_connected" (1 if all spawns reach each
+ * other), "fair_missing" (fair sites that found no room), "fair_spread"
+ * (largest minus smallest driving distance from a spawn to its nearest own
+ * beacon, -1 without fair sites). 0 for an unknown key.
+ */
+OM_API double OM_CALL om_resources_stat(const om_resources* resources, const char* key);
+
 #ifdef __cplusplus
 }
 #endif
