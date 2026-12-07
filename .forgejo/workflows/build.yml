@@ -2,7 +2,7 @@
 # On every push:
 #   linux    CMake build, C++ tests, Python tests (golden hashes in tests/vectors/).
 #   windows  op2maplib.dll for x86 and x64, cross-built with clang-cl
-#            (.forgejo/clang-cl.cmake, CRT/SDK from /opt/xwin), uploaded as an
+#            (cmake/clang-cl.cmake, CRT/SDK from /opt/xwin), uploaded as an
 #            artifact with its SHA-256 sum. The x86 C++ tests also run under Wine
 #            (the runner has no 64-bit Wine, so x64 is only built).
 # .github/workflows/build.yml (GitHub, upstream) is unchanged; Forgejo ignores it
@@ -57,7 +57,7 @@ jobs:
       - name: Cross-build (clang-cl)
         run: |
           nice cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE=$PWD/.forgejo/clang-cl.cmake -DOML_ARCH=${{ matrix.arch }}
+            -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/clang-cl.cmake -DOML_ARCH=${{ matrix.arch }}
           nice cmake --build build
 
       - name: Checksum

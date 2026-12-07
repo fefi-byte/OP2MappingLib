@@ -686,7 +686,7 @@ memory peak on 1024x512 fast: 388 MB (n5), 444 MB with `OM_MAPGEN_GPU_MEM=dev`
 (without the limit and the classes it was 2.4 GB).
 
 Windows: the same source with clang-cl, e.g. `cmake -DCMAKE_TOOLCHAIN_FILE=
-.forgejo/clang-cl.cmake -DOML_ARCH=x64 -DOP2MAPLIB_GPU=ON
+cmake/clang-cl.cmake -DOML_ARCH=x64 -DOP2MAPLIB_GPU=ON
 -DOP2MAPLIB_VULKAN_INCLUDE=<dir with vulkan/ and vk_video/>` (only the
 headers; `vulkan-1.dll` comes with every GPU driver). The DLL grows from
 about 1.40 to 1.76 MB. Under Wine 10 (winevulkan on RADV) the x64 tests pass
