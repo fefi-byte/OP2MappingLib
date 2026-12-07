@@ -96,6 +96,10 @@ struct Painter {
     /// Network rounds and window rim of a repaired spot (patch, close gaps);
     /// paintMap sets the rim by quality (fast 6, good 10).
     int spotRounds = tuneKnob("OM_Q_SPOT", 4), spotRim = 10;
+    /// Draws per spot and step in mendWalls (oml#27): a cliff that has to end
+    /// where the ground below it changes often needs a few draws before both
+    /// pieces get their end tiles.
+    int mendTries = tuneKnob("OM_Q_MEND", 6);
     uint64_t pieceKey = 0;    ///< counts the chunked calls, for their random streams
     // Lava rock (mapgen_netz_fels.Felsmaler): the plan per tile, the vocabulary's
     // rock/lava/seam tiles, the base patterns, and pair tables without a direct
@@ -110,10 +114,13 @@ struct Painter {
     const std::vector<uint64_t>* tLeft;
     const std::vector<uint64_t>* tDown;
     const std::vector<uint64_t>* tUp;
+    std::vector<int8_t> vfam;   ///< cliff family per vocabulary tile, -1 = no cliff tile
 
-    Painter(const LearnedModel& model, const Sketch& sk, const Params& p, nn::Pool& pl, const ProgressFn& pr)
+    Painter(const Profile& profile, const LearnedModel& model, const Sketch& sk, const Params& p, nn::Pool& pl,
+            const ProgressFn& pr)
         : m(model), pool(pl), progress(pr), h(sk.wall.h * 2), w(sk.wall.w * 2), V(model.vocab), open(model.vocab + 1),
           seed(p.seed), tRight(&model.right), tLeft(&model.left), tDown(&model.down), tUp(&model.up) {
+        cliffFamilies(profile);
         sw = Grid<int32_t>(w, h);
         sb = Grid<int32_t>(w, h);
         for (int y = 0; y < h; ++y)
@@ -155,8 +162,28 @@ struct Painter {
         tRight = &bRight; tLeft = &bLeft; tDown = &bDown; tUp = &bUp;
     }
 
+    /// The cliff family (profile "cliffs": mud, sand) of each vocabulary
+    /// tile, -1 for tiles that are no cliff tile.
+    void cliffFamilies(const Profile& profile) {
+        vfam.assign(size_t(V), -1);
+        std::map<std::pair<int, int>, int> fam;
+        for (const CliffTile& t : profile.cliffs.tiles) fam[{t.tileset, t.image}] = t.family;
+        for (int i = 0; i < V; ++i) {
+            const size_t k = size_t(m.vocabMapping[size_t(i)]);
+            if (k >= profile.standardMapping.size()) continue;
+            const auto f = fam.find(profile.standardMapping[k]);
+            if (f != fam.end()) vfam[size_t(i)] = int8_t(f->second);
+        }
+    }
+
     /// Takes the pairs of kBlockedPairs out of the tables (oml#18): cliff
-    /// pairs the training maps hold only by a tiling slip.
+    /// pairs the training maps hold only by a tiling slip. Also every pair of
+    /// two cliff tiles of different families (oml#27): no cliff tiles join a
+    /// mud cliff to a sand cliff, such a pair is a hard cut across the cliff
+    /// along the tile edge. The training maps hold a few (the maps of the
+    /// original game one edge in all 39), so the network could set them where
+    /// the ground below a cliff changes; now the cliff has to end there (end
+    /// tiles, or mendWalls drops the sketch wall at the change).
     void blockPairs() {
         if (tRight == &m.right) {
             bRight = m.right; bLeft = m.left; bDown = m.down; bUp = m.up;
@@ -175,6 +202,21 @@ struct Painter {
                     else { clear(bRight, a, b); clear(bLeft, b, a); }
                 }
         }
+        std::vector<std::vector<int>> famIdx;
+        for (int i = 0; i < V; ++i) {
+            const int f = vfam[size_t(i)];
+            if (f < 0) continue;
+            if (size_t(f) >= famIdx.size()) famIdx.resize(size_t(f) + 1);
+            famIdx[size_t(f)].push_back(i);
+        }
+        for (size_t f = 0; f < famIdx.size(); ++f)
+            for (size_t g = 0; g < famIdx.size(); ++g)
+                if (f != g)
+                    for (int a : famIdx[f])
+                        for (int b : famIdx[g]) {
+                            clear(bRight, a, b); clear(bLeft, b, a);
+                            clear(bDown, a, b); clear(bUp, b, a);
+                        }
     }
 
     bool seenRight(int a, int b) const { return ((*tRight)[size_t(a) * m.words + b / 64] >> (b % 64)) & 1; }
@@ -881,7 +923,8 @@ struct Painter {
     /// then up to four times more with the sketch wall dropped there (grown
     /// by 2, 4, 6, 8), so the cliff ends with its end tiles instead. A spot is
     /// kept only with fewer such pairs and no more unknown pairs in its box,
-    /// else its tiles and sketch go back. Dropping changes the sketch, its
+    /// else its tiles and sketch go back; each step draws up to mendTries
+    /// times (oml#27). Dropping changes the sketch, its
     /// masks and features only within 3 cells of the spot, so the spots run
     /// in parallel as in patch (forSpots).
     void mendWalls(Grid<int32_t>& g, Rng& rng) {
@@ -931,8 +974,12 @@ struct Painter {
                     const int x = c % w - mr.x0, y = c / w - mr.y0;
                     return x >= 0 && y >= 0 && x < mm.w && y < mm.h && mm.at(x, y);
                 };
-                fill(g, r, spotRounds, .9, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
-                if (wallWrongCount(g, x0, y0, x1, y1) < wallBefore && wrongCount(g, x0, y0, x1, y1) <= before) return;
+                for (int t = 0; t < mendTries; ++t) {
+                    if (t)
+                        for (const auto& cv : saved) g.v[size_t(cv.first)] = open;
+                    fill(g, r, spotRounds, .9, [&](int c) { return !inside(c); }, spotRim, -1, -1, mr, own);
+                    if (wallWrongCount(g, x0, y0, x1, y1) < wallBefore && wrongCount(g, x0, y0, x1, y1) <= before) return;
+                }
                 for (const auto& [c, v] : saved) g.v[size_t(c)] = v;
                 if (!savedSketch.empty()) {
                     for (const auto& [c, v] : savedSketch) sw.v[size_t(c)] = v;
@@ -1594,7 +1641,7 @@ Result paintMap(const Profile& profile, const LearnedModel& m, const Params& p, 
     Rng rng = stream(p.seed, 62);
     std::optional<timing::Scope> stage;
     stage.emplace("paint: setup");
-    Painter painter(m, sk, p, pool, progress);
+    Painter painter(profile, m, sk, p, pool, progress);
     const int w = painter.w, h = painter.h;
     chunkSizes(w, h, painter.spotChunk, painter.fillChunk, painter.fillOverlap);
     painter.fillOverlap = tuneKnob("OM_Q_OVERLAP", painter.fillOverlap);

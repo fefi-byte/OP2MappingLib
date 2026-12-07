@@ -331,6 +331,41 @@ The gaps drop by 40-53 % (1024x512: 2.45 -> 1.15 per 10k cells, the originals
 +0.4 %). The step costs about 1.5 s of about 95 s at 1024x512 seed 3; the
 good quality is unchanged (its golden hash too).
 
+## Cliffs across a ground change (oml#27)
+
+Seed 3, 256x128 (editor template "netz"), around tile (123,107): a cliff ran
+from mud into sand and changed from mud cliff tiles to sand cliff tiles at a
+tile edge, a hard straight cut across the cliff. The sketch wall has one
+ground (sand), but with `biome_calm` only the wall's own blocks get it; the
+ground below the cliff changed from mud to sand there, and the network paints
+the cliff in the family of that ground. No cliff tiles join the two families.
+
+- **Mixed-family pairs are blocked.** Two cliff tiles of different families
+  (profile `cliffs`: mud, sand) side by side occur in the maps of the original
+  game once on one edge in all 39 maps; the training maps hold a few. The
+  painter's pair tables no longer allow them (`blockPairs`, families per
+  vocabulary tile from the profile), so such a pair counts as an unknown pair
+  at a cliff and `mendWalls` treats it like the seams of oml#18.
+- **More draws when mending.** Here the pair was unknown already and
+  `mendWalls` left it: each step (repaint, then dropping the sketch wall grown
+  by 4, 6, 8) drew once, and one draw seldom gives both pieces their end tiles.
+  Now each step draws up to 6 times (`OM_Q_MEND`, measuring only) and keeps
+  the first spot with fewer unknown pairs at a cliff and no more unknown pairs.
+  The extra draws only happen on spots that still fail, so golden maps and
+  most maps stay the same.
+
+Measured (editor template "netz", fast; "switches" = tile edges between a mud
+and a sand cliff tile, "open" = unknown pairs at a cliff left after mending,
+"breaks" as in oml#18):
+
+| | switches before | after | open before | after | breaks before | after |
+|---|---|---|---|---|---|---|
+| 256x128, seeds 1-16 | 4 | 0 | 32 | 9 | 342 | 340 |
+| 1024x512, seeds 1-4 | 2 | 0 | | | 1659 | 1646 |
+
+"open before" is with the blocked pairs and one draw. With 3 draws the 256x128 seeds left 2 switches and 21 open pairs. The time
+is within the noise of the measurements (other jobs ran alongside).
+
 ## Using it
 
 ```c
